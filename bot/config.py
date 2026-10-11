@@ -308,6 +308,11 @@ class Config:
         sec = self._objmapper_section()
         return int(sec.get('nick_min_length', 1)), int(sec.get('nick_max_length', 24))
 
+    def get_objmapper_auth_channel_id(self) -> Optional[int]:
+        """ID канала с кнопкой «Получить код» (пусто — бот сам кнопку не размещает)"""
+        channel_id = self._objmapper_section().get('auth_channel_id')
+        return int(channel_id) if channel_id else None
+
     def is_objmapper_telemetry_enabled(self) -> bool:
         """Включён ли приём телеметрии использования (по умолчанию да)"""
         return bool(self._objmapper_section().get('telemetry_enabled', True))
