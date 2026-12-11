@@ -195,6 +195,14 @@ class Config:
         """Получить ID главного сервера"""
         return int(self._config['bot']['main_server_id'])
 
+    def get_main_invite_url(self) -> Optional[str]:
+        """
+        Постоянное приглашение на главный сервер САЕС (https://discord.gg/...).
+        Показывается игрокам, которым для заявки нужно вступить в САЕС.
+        """
+        url = str(self._config['bot'].get('main_invite_url') or '').strip()
+        return url if url.startswith('https://') else None
+
     def get_command_prefix(self) -> str:
         """Получить префикс команд"""
         return self._config['bot'].get('command_prefix', '!')

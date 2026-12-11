@@ -130,13 +130,68 @@ async def test_entry_rejects_when_not_configured(repo):
     inter.response.send_modal.assert_not_awaited()
 
 
-async def test_entry_requires_saes_membership(repo):
+INVITE = "https://discord.gg/saes"
+
+
+def link_buttons(view):
+    return [i for i in walk(view) if isinstance(i, discord.ui.Button) and i.url]
+
+
+async def test_entry_requires_saes_membership_with_invite(repo):
     await ready(repo)
     inter = make_interaction(repo)
+    inter.client.config.get_main_invite_url.return_value = INVITE
     with patch.object(ui, "is_member_of_main", AsyncMock(return_value=False)):
         await press_entry(inter)
-    assert "САЕС" in sent_text(inter)
     inter.response.send_modal.assert_not_awaited()
+    kwargs = inter.response.send_message.await_args.kwargs
+    view = kwargs["view"]
+    assert kwargs["ephemeral"] is True
+    assert "Нужно вступить в САЕС" in texts(view)
+    assert [b.url for b in link_buttons(view)] == [INVITE]
+    assert "fr:recheck" in interactive_ids(view)
+
+
+async def test_membership_view_without_invite_still_offers_recheck():
+    view = ui.membership_required_view(None)
+    assert link_buttons(view) == []
+    assert "fr:recheck" in interactive_ids(view)
+    assert "руководства фракции" in texts(view)
+
+
+async def test_recheck_still_not_member_updates_same_message(repo):
+    await ready(repo)
+    inter = make_interaction(repo)
+    inter.client.config.get_main_invite_url.return_value = INVITE
+    with patch.object(ui, "is_member_of_main", AsyncMock(return_value=False)):
+        await ui.RecheckButton().callback(inter)
+    inter.response.send_message.assert_not_awaited()
+    view = inter.response.edit_message.await_args.kwargs["view"]
+    assert "всё ещё не видим" in texts(view)
+
+
+async def test_recheck_after_joining_opens_form(repo):
+    await ready(repo)
+    inter = make_interaction(repo)
+    with patch.object(ui, "is_member_of_main", AsyncMock(return_value=True)):
+        await ui.RecheckButton().callback(inter)
+    assert isinstance(inter.response.send_modal.await_args.args[0], ui.RequestModal)
+
+
+async def test_recheck_other_blocks_edit_message(repo):
+    await ready(repo)
+    await make_request(repo)
+    inter = make_interaction(repo)
+    with patch.object(ui, "is_member_of_main", AsyncMock(return_value=True)):
+        await ui.RecheckButton().callback(inter)
+    assert "уже есть заявка" in texts(inter.response.edit_message.await_args.kwargs["view"])
+
+
+def test_entry_view_links_saes_when_invite_configured():
+    view = ui.entry_view(fake_guild(), INVITE)
+    assert f"[САЕС]({INVITE})" in texts(view)
+    assert [b.url for b in link_buttons(view)] == [INVITE]
+    assert link_buttons(ui.entry_view(fake_guild())) == []
 
 
 async def test_entry_blocks_second_pending_request(repo):
@@ -270,6 +325,7 @@ async def test_dynamic_item_roundtrip_from_custom_id():
     btn = await ui.PresetPageButton.from_custom_id(None, None, match)
     assert btn.category_id is None and btn.direction == "n"
     assert re.fullmatch(ui.EntryButton.__discord_ui_compiled_template__, "fr:open")
+    assert re.fullmatch(ui.RecheckButton.__discord_ui_compiled_template__, "fr:recheck")
 
 
 async def test_done_denied_for_non_reviewer(repo):

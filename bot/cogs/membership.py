@@ -180,8 +180,12 @@ class MembershipCog(commands.Cog):
 
     async def _notify_user(self, user: discord.abc.User):
         """Отправить пользователю DM о снятии ролей"""
+        text = LEFT_SERVER_DM
+        invite = self.bot.config.get_main_invite_url()
+        if invite:
+            text += f"\n\nПриглашение на сервер САЕС: {invite}"
         try:
-            await user.send(LEFT_SERVER_DM)
+            await user.send(text)
         except discord.Forbidden:
             logger.info(f"Не удалось отправить DM пользователю {user.id} (закрыты ЛС)")
         except discord.HTTPException as e:

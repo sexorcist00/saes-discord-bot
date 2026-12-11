@@ -82,20 +82,100 @@ async def reply(interaction: discord.Interaction, text: str) -> None:
 # ═══════════════════════════ 1. Кнопка подачи ═══════════════════════════
 
 
-def entry_view(guild: discord.Guild) -> discord.ui.LayoutView:
+def invite_button(url: str, label: str = "Вступить в САЕС") -> discord.ui.Button:
+    return discord.ui.Button(label=label, emoji="🔗", style=discord.ButtonStyle.link, url=url)
+
+
+def entry_view(guild: discord.Guild, invite_url: Optional[str] = None) -> discord.ui.LayoutView:
     """Сообщение с кнопкой «Запросить роли» для канала фракции."""
+    saes = f"[САЕС]({invite_url})" if invite_url else "**САЕС**"
+    buttons: List[discord.ui.Item] = [EntryButton()]
+    if invite_url:
+        buttons.append(invite_button(invite_url, "Сервер САЕС"))
     return v2.panel(
         f"## ✉️ Запрос ролей\nЗапросите роли на сервере **{v2.esc(guild.name)}**.",
         v2.sep(),
         v2.bullet_list([
             "Укажите никнейм персонажа и OOC-никнейм — по ним вас найдут.",
             "Выберите отдел и напишите должность.",
-            "Нужно состоять в Discord-сервере сообщества **САЕС**.",
+            f"Нужно состоять в Discord-сервере сообщества {saes}.",
             "Решение придёт в личные сообщения — не закрывайте их.",
         ]),
-        v2.row(EntryButton()),
+        v2.row(*buttons),
         color=v2.COLOR_INFO,
     )
+
+
+def membership_required_view(invite_url: Optional[str], *, rechecked: bool = False) -> discord.ui.LayoutView:
+    """Эфемерное сообщение игроку без членства в САЕС: ссылка + повторная проверка."""
+    body = ("Роли фракции выдаются только участникам Discord-сервера сообщества САЕС. "
+            "Вступите и нажмите «Проверить снова».")
+    if not invite_url:
+        body = ("Роли фракции выдаются только участникам Discord-сервера сообщества САЕС. "
+                "Приглашение можно получить у руководства фракции; после вступления "
+                "нажмите «Проверить снова».")
+    if rechecked:
+        body += "\n-# ⚠️ Мы всё ещё не видим вас на сервере САЕС. Проверьте, что вступили этим же аккаунтом."
+    buttons: List[discord.ui.Item] = []
+    if invite_url:
+        buttons.append(invite_button(invite_url))
+    buttons.append(RecheckButton())
+    return v2.panel(
+        f"### Нужно вступить в САЕС\n{body}",
+        v2.row(*buttons),
+        color=v2.COLOR_PENDING,
+    )
+
+
+async def check_can_request(interaction: discord.Interaction, *, rechecked: bool = False):
+    """
+    Все проверки перед открытием формы. Если подать заявку нельзя — сам отвечает
+    игроку и возвращает None; иначе возвращает настройки фракции.
+    rechecked — вызов из «Проверить снова»: ответ правит то же эфемерное сообщение.
+    """
+    client = interaction.client
+    guild = interaction.guild
+    if guild is None:
+        return None
+    repo = repo_of(client)
+    settings = await repo.get_settings(guild.id)
+    if settings is None or not settings.is_ready:
+        await _answer(interaction, rechecked, "❌ Приём заявок на этом сервере сейчас не работает. "
+                                              "Сообщите руководству фракции.")
+        return None
+
+    if not await is_member_of_main(client, interaction.user.id):
+        view = membership_required_view(client.config.get_main_invite_url(), rechecked=rechecked)
+        if rechecked:
+            await interaction.response.edit_message(view=view)
+        else:
+            await interaction.response.send_message(view=view, ephemeral=True)
+        return None
+
+    if await repo.has_pending_request(guild.id, interaction.user.id):
+        await _answer(interaction, rechecked, "⏳ У вас уже есть заявка на рассмотрении. Дождитесь решения.")
+        return None
+
+    member = interaction.user if isinstance(interaction.user, discord.Member) else None
+    if member is None or not core.is_reviewer(settings, member):
+        age = await repo.get_last_request_age_seconds(guild.id, interaction.user.id)
+        wait = core.cooldown_remaining_minutes(age, settings.cooldown_minutes)
+        if wait:
+            await _answer(interaction, rechecked, f"⏳ Подождите ещё {wait} мин. перед новой заявкой.")
+            return None
+    return settings
+
+
+async def _answer(interaction: discord.Interaction, rechecked: bool, text: str) -> None:
+    if rechecked:
+        await interaction.response.edit_message(view=v2.notice(text))
+    else:
+        await reply(interaction, text)
+
+
+async def open_request_form(interaction: discord.Interaction, settings: FactionSettings) -> None:
+    departments = await repo_of(interaction.client).list_categories(interaction.guild.id, None)
+    await interaction.response.send_modal(RequestModal(settings, departments, interaction.guild))
 
 
 class EntryButton(discord.ui.DynamicItem[discord.ui.Button], template=r"fr:open"):
@@ -111,39 +191,27 @@ class EntryButton(discord.ui.DynamicItem[discord.ui.Button], template=r"fr:open"
         return cls()
 
     async def callback(self, interaction: discord.Interaction):
-        client = interaction.client
-        guild = interaction.guild
-        if guild is None:
-            return
-        repo = repo_of(client)
-        settings = await repo.get_settings(guild.id)
-        if settings is None or not settings.is_ready:
-            await reply(interaction, "❌ Приём заявок на этом сервере сейчас не работает. "
-                                     "Сообщите руководству фракции.")
-            return
+        settings = await check_can_request(interaction)
+        if settings is not None:
+            await open_request_form(interaction, settings)
 
-        if not await is_member_of_main(client, interaction.user.id):
-            await reply(
-                interaction,
-                "❌ Чтобы запросить роли, сначала вступите в Discord-сервер сообщества "
-                "**САЕС**, затем повторите попытку.",
-            )
-            return
 
-        if await repo.has_pending_request(guild.id, interaction.user.id):
-            await reply(interaction, "⏳ У вас уже есть заявка на рассмотрении. Дождитесь решения.")
-            return
+class RecheckButton(discord.ui.DynamicItem[discord.ui.Button], template=r"fr:recheck"):
+    """«Проверить снова» после вступления в САЕС: при успехе сразу открывает форму."""
 
-        member = interaction.user if isinstance(interaction.user, discord.Member) else None
-        if member is None or not core.is_reviewer(settings, member):
-            age = await repo.get_last_request_age_seconds(guild.id, interaction.user.id)
-            wait = core.cooldown_remaining_minutes(age, settings.cooldown_minutes)
-            if wait:
-                await reply(interaction, f"⏳ Подождите ещё {wait} мин. перед новой заявкой.")
-                return
+    def __init__(self):
+        super().__init__(discord.ui.Button(
+            label="Проверить снова", emoji="🔄", style=discord.ButtonStyle.green, custom_id="fr:recheck"
+        ))
 
-        departments = await repo.list_categories(guild.id, None)
-        await interaction.response.send_modal(RequestModal(settings, departments, guild))
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls()
+
+    async def callback(self, interaction: discord.Interaction):
+        settings = await check_can_request(interaction, rechecked=True)
+        if settings is not None:
+            await open_request_form(interaction, settings)
 
 
 # ═══════════════════════════ 2. Форма заявки ═══════════════════════════
@@ -876,4 +944,4 @@ class ConfirmNicknameView(discord.ui.LayoutView):
         await interaction.response.edit_message(view=v2.notice("Отменено."))
 
 
-DYNAMIC_ITEMS = (EntryButton, ReviewActionButton, PresetNavSelect, PresetPageButton)
+DYNAMIC_ITEMS = (EntryButton, RecheckButton, ReviewActionButton, PresetNavSelect, PresetPageButton)

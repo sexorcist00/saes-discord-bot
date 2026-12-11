@@ -60,7 +60,7 @@ async def place_entry_message(bot, guild: discord.Guild) -> Tuple[bool, str]:
     if not isinstance(channel, discord.TextChannel):
         return False, "Канал кнопки не найден."
 
-    view = entry_view(guild)
+    view = entry_view(guild, bot.config.get_main_invite_url())
     if settings.button_message_id:
         try:
             message = await channel.fetch_message(settings.button_message_id)

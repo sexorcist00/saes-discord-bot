@@ -214,6 +214,7 @@ async def test_place_entry_message_creates_then_edits(repo):
     guild.get_channel.return_value = channel
     bot = MagicMock()
     bot.faction_requests = repo
+    bot.config.get_main_invite_url.return_value = None
 
     ok, text = await place_entry_message(bot, guild)
     assert not ok and "канал" in text  # канал кнопки ещё не выбран
@@ -245,6 +246,7 @@ async def test_place_entry_message_replaces_legacy_embed_message(repo):
     guild.get_channel.return_value = channel
     bot = MagicMock()
     bot.faction_requests = repo
+    bot.config.get_main_invite_url.return_value = None
     await repo.update_settings(GID, button_channel_id=55, button_message_id=1)
 
     ok, _ = await place_entry_message(bot, guild)
