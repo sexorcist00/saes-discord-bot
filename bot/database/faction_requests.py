@@ -52,13 +52,17 @@ SCHEMA = [
         ooc_nickname TEXT,
         requested_roles TEXT,
         forum_account TEXT,
-        embed TEXT NOT NULL,
+        category_id INTEGER,
+        snapshot TEXT,
+        embed TEXT NOT NULL DEFAULT '{}',
         status TEXT NOT NULL DEFAULT 'pending'
             CHECK(status IN ('pending', 'approved', 'rejected', 'deleted')),
         finished_by INTEGER,
         applied_preset_id INTEGER,
         reject_reason TEXT,
         nickname_changed INTEGER NOT NULL DEFAULT 0,
+        applied_nickname TEXT,
+        outcome_note TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         finished_at TIMESTAMP,
         last_reminder_at TIMESTAMP,
@@ -138,10 +142,27 @@ DEFAULT_REJECT_REASONS = [
 DEFAULT_FORUM_LABEL = "Форумный аккаунт фракции"
 
 
+# Колонки, добавленные после первой версии (карточки на Components V2).
+# Для БД, созданных первой версией запросника, досоздаются через ALTER TABLE.
+# Колонка embed осталась от первой версии и больше не используется.
+ROLE_REQUESTS_ADDED_COLUMNS = {
+    "category_id": "INTEGER",
+    "snapshot": "TEXT",
+    "applied_nickname": "TEXT",
+    "outcome_note": "TEXT",
+}
+
+
 async def create_schema(db: aiosqlite.Connection) -> None:
-    """Создать таблицы запросника (вызывается из initialize_database)."""
+    """Создать таблицы запросника и догнать схему (вызывается из initialize_database)."""
     for sql in SCHEMA:
         await db.execute(sql)
+    async with db.execute("PRAGMA table_info(role_requests)") as cursor:
+        existing = {row[1] for row in await cursor.fetchall()}
+    for column, ddl in ROLE_REQUESTS_ADDED_COLUMNS.items():
+        if column not in existing:
+            await db.execute(f"ALTER TABLE role_requests ADD COLUMN {column} {ddl}")
+            logger.info(f"role_requests: добавлена колонка {column}")
 
 
 # ─────────────────────────────── Модели ───────────────────────────────
@@ -192,6 +213,16 @@ class FactionSettings:
             forum_label=row["forum_label"],
             cooldown_minutes=int(row["cooldown_minutes"]),
         )
+
+
+def _request_dict(row) -> Dict[str, Any]:
+    d = dict(row)
+    try:
+        d["snapshot"] = json.loads(d.get("snapshot") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        d["snapshot"] = {}
+    d.pop("embed", None)
+    return d
 
 
 def _preset_dict(row) -> Dict[str, Any]:
@@ -277,22 +308,28 @@ class FactionRequestsRepository:
         ooc_nickname: str,
         requested_roles: str,
         forum_account: str,
-        embed: dict,
+        category_id: Optional[int] = None,
+        snapshot: Optional[dict] = None,
     ) -> None:
+        """
+        snapshot — данные игрока на момент подачи (аватар, даты, роли), чтобы
+        карточку можно было перерисовать в любой момент одинаково.
+        """
         await self._execute(
             """
             INSERT INTO role_requests (
                 message_id, guild_id, channel_id, user_id, ic_nickname, ooc_nickname,
-                requested_roles, forum_account, embed, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', CURRENT_TIMESTAMP)
+                requested_roles, forum_account, category_id, snapshot, embed, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 'pending', CURRENT_TIMESTAMP)
             """,
             (message_id, guild_id, channel_id, user_id, ic_nickname, ooc_nickname,
-             requested_roles, forum_account, json.dumps(embed)),
+             requested_roles, forum_account, category_id,
+             json.dumps(snapshot or {}, ensure_ascii=False)),
         )
 
     async def get_request(self, message_id: int) -> Optional[Dict[str, Any]]:
         row = await self._one("SELECT * FROM role_requests WHERE message_id = ?", (message_id,))
-        return dict(row) if row else None
+        return _request_dict(row) if row else None
 
     async def finish_request(
         self,
@@ -302,6 +339,7 @@ class FactionRequestsRepository:
         finished_by: int,
         reject_reason: Optional[str] = None,
         applied_preset_id: Optional[int] = None,
+        outcome_note: Optional[str] = None,
     ) -> bool:
         """
         Атомарно закрыть заявку. Возвращает False, если заявка уже не pending
@@ -313,10 +351,10 @@ class FactionRequestsRepository:
             """
             UPDATE role_requests
             SET status = ?, finished_by = ?, finished_at = CURRENT_TIMESTAMP,
-                reject_reason = ?, applied_preset_id = ?
+                reject_reason = ?, applied_preset_id = ?, outcome_note = ?
             WHERE message_id = ? AND status = 'pending'
             """,
-            (status, finished_by, reject_reason, applied_preset_id, message_id),
+            (status, finished_by, reject_reason, applied_preset_id, outcome_note, message_id),
         )
         return cursor.rowcount == 1
 
@@ -326,7 +364,7 @@ class FactionRequestsRepository:
             """
             UPDATE role_requests
             SET status = 'pending', finished_by = NULL, finished_at = NULL,
-                applied_preset_id = NULL, reject_reason = NULL
+                applied_preset_id = NULL, reject_reason = NULL, outcome_note = NULL
             WHERE message_id = ?
             """,
             (message_id,),
@@ -338,15 +376,15 @@ class FactionRequestsRepository:
             (message_id,),
         )
 
-    async def set_request_embed(self, message_id: int, embed: dict) -> None:
+    async def set_outcome_note(self, message_id: int, note: Optional[str]) -> None:
         await self._execute(
-            "UPDATE role_requests SET embed = ? WHERE message_id = ?",
-            (json.dumps(embed), message_id),
+            "UPDATE role_requests SET outcome_note = ? WHERE message_id = ?", (note, message_id)
         )
 
-    async def mark_nickname_changed(self, message_id: int) -> None:
+    async def set_applied_nickname(self, message_id: int, nickname: str) -> None:
         await self._execute(
-            "UPDATE role_requests SET nickname_changed = 1 WHERE message_id = ?", (message_id,)
+            "UPDATE role_requests SET nickname_changed = 1, applied_nickname = ? WHERE message_id = ?",
+            (nickname, message_id),
         )
 
     async def get_last_request_age_seconds(self, guild_id: int, user_id: int) -> Optional[float]:
@@ -374,7 +412,7 @@ class FactionRequestsRepository:
             "ORDER BY created_at DESC LIMIT ?",
             (guild_id, user_id, limit),
         )
-        return [dict(r) for r in rows]
+        return [_request_dict(r) for r in rows]
 
     async def get_pending_for_reminder(self, min_age_hours: float) -> List[Dict]:
         rows = await self._all(
@@ -387,7 +425,7 @@ class FactionRequestsRepository:
             """,
             (min_age_hours,),
         )
-        return [dict(r) for r in rows]
+        return [_request_dict(r) for r in rows]
 
     async def mark_reminded(self, message_id: int) -> None:
         await self._execute(

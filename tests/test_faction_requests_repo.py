@@ -26,7 +26,8 @@ async def make_request(repo, message_id=1, guild_id=G1, user_id=500):
     await repo.create_request(
         message_id=message_id, guild_id=guild_id, channel_id=77, user_id=user_id,
         ic_nickname="John Doe", ooc_nickname="john", requested_roles="Officer",
-        forum_account="forum/john", embed={"title": "x"},
+        forum_account="forum/john", category_id=None,
+        snapshot={"display_name": "John", "role_ids": [1, 2]},
     )
 
 
@@ -203,3 +204,64 @@ async def test_reject_reason_crud(repo):
     assert await repo.get_reason(G2, rid) is None
     await repo.delete_reason(G1, rid)
     assert await repo.get_reason(G1, rid) is None
+
+
+async def test_request_snapshot_roundtrip(repo):
+    await make_request(repo)
+    req = await repo.get_request(1)
+    assert req["snapshot"] == {"display_name": "John", "role_ids": [1, 2]}
+    assert "embed" not in req
+    await repo.set_applied_nickname(1, "John Doe (jd)")
+    await repo.set_outcome_note(1, "Не выдано: X")
+    req = await repo.get_request(1)
+    assert req["nickname_changed"] == 1 and req["applied_nickname"] == "John Doe (jd)"
+    assert req["outcome_note"] == "Не выдано: X"
+
+
+async def test_finish_request_stores_outcome_and_reopen_clears_it(repo):
+    await make_request(repo)
+    await repo.finish_request(1, status="approved", finished_by=9, outcome_note="note")
+    assert (await repo.get_request(1))["outcome_note"] == "note"
+    await repo.reopen_request(1)
+    assert (await repo.get_request(1))["outcome_note"] is None
+
+
+async def test_migration_adds_columns_to_first_version_table(tmp_path):
+    """БД первой версии запросника (без snapshot/category_id/…) догоняет схему."""
+    import aiosqlite
+    path = str(tmp_path / "old.db")
+    async with aiosqlite.connect(path) as db:
+        await db.execute("""
+            CREATE TABLE role_requests (
+                message_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                ic_nickname TEXT, ooc_nickname TEXT, requested_roles TEXT, forum_account TEXT,
+                embed TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'approved', 'rejected', 'deleted')),
+                finished_by INTEGER, applied_preset_id INTEGER, reject_reason TEXT,
+                nickname_changed INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, finished_at TIMESTAMP,
+                last_reminder_at TIMESTAMP, reminder_count INTEGER NOT NULL DEFAULT 0)
+        """)
+        await db.execute(
+            "INSERT INTO role_requests (message_id, guild_id, channel_id, user_id, embed) "
+            "VALUES (5, 1, 2, 3, '{\"title\": \"old\"}')"
+        )
+        await db.commit()
+    await initialize_database(path)
+    ops = DatabaseOperations(path)
+    await ops.connect()
+    try:
+        repo = FactionRequestsRepository(ops)
+        old = await repo.get_request(5)
+        assert old["snapshot"] == {} and old["category_id"] is None
+        await repo.create_request(
+            message_id=6, guild_id=1, channel_id=2, user_id=4, ic_nickname="a",
+            ooc_nickname="b", requested_roles="c", forum_account="d",
+            category_id=7, snapshot={"x": 1},
+        )
+        new = await repo.get_request(6)
+        assert new["category_id"] == 7 and new["snapshot"] == {"x": 1}
+    finally:
+        await ops.close()

@@ -1,19 +1,21 @@
 """
-UI запросника ролей фракций (порт role-manager из lspdmanager2).
+UI запросника ролей фракций на Components V2 (порт role-manager из lspdmanager2).
 
 Поток:
-  1. Игрок жмёт «Запросить роли» в канале фракции (RequestEntryView, постоянная).
+  1. Игрок жмёт «Запросить роли» в канале фракции (EntryButton, DynamicItem).
      Проверки: запросник настроен, игрок состоит в Discord САЕС, нет открытой
      заявки, не истёк кулдаун.
-  2. Форма (RequestModal): IC-ник, OOC-ник, нужные роли, форумный аккаунт.
-  3. Карточка заявки уходит в канал проверки фракции. На ней:
-     «Выполнено» / «Отклонить» / «Изменить никнейм» / «Настройки» и
-     каскадный выбор пресета (категории → подкатегории → пресеты, с листанием).
+  2. Форма (RequestModal): IC-ник, OOC-ник, отдел (список), должность/роли,
+     форумный аккаунт.
+  3. Карточка заявки уходит в канал проверки фракции: контейнер с данными игрока,
+     кнопки «Выполнено» / «Отклонить» / «Изменить никнейм» / «Настройки» и
+     каскадный выбор пресета, который сразу открыт в отделе, выбранном игроком.
   4. Выбор пресета → подтверждение со списком ролей → бот выдаёт роли.
 
-Все компоненты карточки — DynamicItem: состояние (категория, страница) зашито
-в custom_id, а заявка находится в БД по ID сообщения. Поэтому после рестарта
-ничего не нужно перевешивать на конкретные сообщения.
+Карточка не хранит своё оформление: она целиком перерисовывается из строки
+заявки в БД (render_card). Все интерактивные элементы — DynamicItem: состояние
+(категория, страница) зашито в custom_id, заявка ищется по ID сообщения, так
+что после рестарта ничего не нужно перевешивать.
 """
 
 from __future__ import annotations
@@ -25,11 +27,13 @@ import discord
 from bot.cogs.membership import is_member_of_main
 from bot.core import faction_requests as core
 from bot.database.faction_requests import FactionRequestsRepository, FactionSettings
+from bot.ui import v2
 from bot.utils.logger import get_logger
 
 logger = get_logger("ui.faction_requests")
 
 MAX_SELECT_OPTIONS = 25
+_UNSET = object()
 
 
 def repo_of(client) -> FactionRequestsRepository:
@@ -67,40 +71,46 @@ async def resolve_member(guild: discord.Guild, user_id: int) -> Optional[discord
         return None
 
 
-async def reply(interaction: discord.Interaction, text: str, **kwargs) -> None:
-    """Ответить эфемерно, независимо от того, был ли уже ответ на interaction."""
+async def reply(interaction: discord.Interaction, text: str) -> None:
+    """Короткий эфемерный ответ обычным текстом (не V2)."""
     if interaction.response.is_done():
-        await interaction.followup.send(text, ephemeral=True, **kwargs)
+        await interaction.followup.send(text, ephemeral=True)
     else:
-        await interaction.response.send_message(text, ephemeral=True, **kwargs)
+        await interaction.response.send_message(text, ephemeral=True)
 
 
 # ═══════════════════════════ 1. Кнопка подачи ═══════════════════════════
 
 
-def entry_embed(guild: discord.Guild) -> discord.Embed:
-    return discord.Embed(
-        title="Запрос ролей",
-        description=(
-            f"Нажмите кнопку ниже, чтобы запросить роли на сервере **{guild.name}**.\n\n"
-            "• Укажите никнейм персонажа и OOC-никнейм — по ним вас найдут.\n"
-            "• Перед подачей нужно состоять в Discord-сервере сообщества **САЕС**.\n"
-            "• Решение придёт в личные сообщения."
-        ),
-        color=discord.Color.blurple(),
+def entry_view(guild: discord.Guild) -> discord.ui.LayoutView:
+    """Сообщение с кнопкой «Запросить роли» для канала фракции."""
+    return v2.panel(
+        f"## ✉️ Запрос ролей\nЗапросите роли на сервере **{v2.esc(guild.name)}**.",
+        v2.sep(),
+        v2.bullet_list([
+            "Укажите никнейм персонажа и OOC-никнейм — по ним вас найдут.",
+            "Выберите отдел и напишите должность.",
+            "Нужно состоять в Discord-сервере сообщества **САЕС**.",
+            "Решение придёт в личные сообщения — не закрывайте их.",
+        ]),
+        v2.row(EntryButton()),
+        color=v2.COLOR_INFO,
     )
 
 
-class RequestEntryView(discord.ui.View):
-    """Постоянная кнопка в канале фракции (один custom_id на все серверы)."""
+class EntryButton(discord.ui.DynamicItem[discord.ui.Button], template=r"fr:open"):
+    """Кнопка подачи. Один custom_id на все серверы; сервер берётся из interaction."""
 
     def __init__(self):
-        super().__init__(timeout=None)
+        super().__init__(discord.ui.Button(
+            label="Запросить роли", emoji="✉️", style=discord.ButtonStyle.green, custom_id="fr:open"
+        ))
 
-    @discord.ui.button(
-        label="Запросить роли", emoji="✉️", style=discord.ButtonStyle.green, custom_id="fr:open"
-    )
-    async def open_request(self, interaction: discord.Interaction, button: discord.ui.Button):
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls()
+
+    async def callback(self, interaction: discord.Interaction):
         client = interaction.client
         guild = interaction.guild
         if guild is None:
@@ -120,8 +130,7 @@ class RequestEntryView(discord.ui.View):
             )
             return
 
-        pending_id = await repo.has_pending_request(guild.id, interaction.user.id)
-        if pending_id:
+        if await repo.has_pending_request(guild.id, interaction.user.id):
             await reply(interaction, "⏳ У вас уже есть заявка на рассмотрении. Дождитесь решения.")
             return
 
@@ -133,35 +142,61 @@ class RequestEntryView(discord.ui.View):
                 await reply(interaction, f"⏳ Подождите ещё {wait} мин. перед новой заявкой.")
                 return
 
-        await interaction.response.send_modal(RequestModal(settings))
+        departments = await repo.list_categories(guild.id, None)
+        await interaction.response.send_modal(RequestModal(settings, departments, guild))
 
 
 # ═══════════════════════════ 2. Форма заявки ═══════════════════════════
 
+DEPARTMENT_NONE = "none"
 
-class RequestModal(discord.ui.Modal, title="Запрос ролей"):
-    ic_nickname = discord.ui.TextInput(
-        label="Никнейм персонажа (IC)", placeholder="Например: John Doe", max_length=64
-    )
-    ooc_nickname = discord.ui.TextInput(
-        label="Ваш OOC-никнейм", placeholder="Например: JohnPlayer", max_length=32
-    )
-    requested_roles = discord.ui.TextInput(
-        label="Какие роли нужны",
-        style=discord.TextStyle.long,
-        placeholder="Например: Officer II, Patrol Division",
-        max_length=300,
-    )
-    forum_account = discord.ui.TextInput(
-        label="Форумный аккаунт",
-        placeholder="Ссылка на профиль; в профиле должен быть указан Discord",
-        max_length=200,
-    )
 
-    def __init__(self, settings: FactionSettings):
-        super().__init__()
+class RequestModal(discord.ui.Modal):
+    def __init__(self, settings: FactionSettings, departments: List[dict],
+                 guild: Optional[discord.Guild] = None):
+        super().__init__(title="Запрос ролей")
         self.settings = settings
-        self.forum_account.label = settings.forum_label_text
+        self.ic_nickname = discord.ui.TextInput(placeholder="Например: John Doe", max_length=64)
+        self.ooc_nickname = discord.ui.TextInput(placeholder="Например: JohnPlayer", max_length=32)
+        self.requested_roles = discord.ui.TextInput(
+            style=discord.TextStyle.long,
+            placeholder="Например: Police Officer II, патрульный",
+            max_length=300,
+        )
+        self.forum_account = discord.ui.TextInput(
+            placeholder="Ссылка на профиль; в профиле должен быть указан Discord", max_length=200
+        )
+        self.department: Optional[discord.ui.Select] = None
+
+        self.add_item(discord.ui.Label(text="Никнейм персонажа (IC)", component=self.ic_nickname))
+        self.add_item(discord.ui.Label(text="Ваш OOC-никнейм", component=self.ooc_nickname))
+        if departments:
+            options = [
+                discord.SelectOption(
+                    label=d["name"][:100], value=str(d["category_id"]),
+                    emoji=core.parse_emoji(d.get("emoji"), guild),
+                )
+                for d in departments[: MAX_SELECT_OPTIONS - 1]
+            ]
+            options.append(discord.SelectOption(
+                label="Другое / не знаю", value=DEPARTMENT_NONE, emoji="❔"
+            ))
+            self.department = discord.ui.Select(placeholder="Выберите отдел", options=options)
+            self.add_item(discord.ui.Label(
+                text="Отдел", description="Куда вы вступаете или переводитесь",
+                component=self.department,
+            ))
+        self.add_item(discord.ui.Label(
+            text="Должность и нужные роли", component=self.requested_roles
+        ))
+        self.add_item(discord.ui.Label(text=settings.forum_label_text, component=self.forum_account))
+
+    @property
+    def department_id(self) -> Optional[int]:
+        if self.department is None or not self.department.values:
+            return None
+        value = self.department.values[0]
+        return None if value == DEPARTMENT_NONE else int(value)
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -186,19 +221,28 @@ class RequestModal(discord.ui.Modal, title="Запрос ролей"):
             await interaction.followup.send("⏳ У вас уже есть заявка на рассмотрении.", ephemeral=True)
             return
 
+        department_id = self.department_id
+        if department_id is not None and await repo.get_category(guild.id, department_id) is None:
+            department_id = None  # отдел удалили, пока игрок заполнял форму
+
         member = await resolve_member(guild, interaction.user.id)
-        embed = core.build_request_embed(
-            user=interaction.user,
-            member=member,
-            ic_nickname=self.ic_nickname.value,
-            ooc_nickname=self.ooc_nickname.value,
-            requested_roles=self.requested_roles.value,
-            forum_account=self.forum_account.value,
-            forum_label=settings.forum_label_text,
-        )
-        view = await build_review_view(repo, guild)
+        request = {
+            "message_id": 0,
+            "guild_id": guild.id,
+            "channel_id": channel.id,
+            "user_id": interaction.user.id,
+            "ic_nickname": self.ic_nickname.value.strip(),
+            "ooc_nickname": self.ooc_nickname.value.strip(),
+            "requested_roles": self.requested_roles.value.strip(),
+            "forum_account": self.forum_account.value.strip(),
+            "category_id": department_id,
+            "snapshot": core.make_snapshot(interaction.user, member),
+            "status": "pending",
+            "created_at": discord.utils.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        view = await render_card(repo, guild, request)
         try:
-            message = await channel.send(embed=embed, view=view)
+            message = await channel.send(view=view, allowed_mentions=v2.NO_MENTIONS)
         except discord.HTTPException as e:
             logger.error(f"[{guild.id}] Не удалось отправить заявку в канал проверки: {e}")
             await interaction.followup.send(
@@ -214,11 +258,12 @@ class RequestModal(discord.ui.Modal, title="Запрос ролей"):
                 guild_id=guild.id,
                 channel_id=channel.id,
                 user_id=interaction.user.id,
-                ic_nickname=self.ic_nickname.value.strip(),
-                ooc_nickname=self.ooc_nickname.value.strip(),
-                requested_roles=self.requested_roles.value.strip(),
-                forum_account=self.forum_account.value.strip(),
-                embed=embed.to_dict(),
+                ic_nickname=request["ic_nickname"],
+                ooc_nickname=request["ooc_nickname"],
+                requested_roles=request["requested_roles"],
+                forum_account=request["forum_account"],
+                category_id=department_id,
+                snapshot=request["snapshot"],
             )
         except Exception as e:  # noqa: BLE001 — без записи в БД карточка бесполезна
             logger.error(f"[{guild.id}] Ошибка сохранения заявки: {e}", exc_info=True)
@@ -243,22 +288,130 @@ class RequestModal(discord.ui.Modal, title="Запрос ролей"):
 # ═══════════════════════ 3. Карточка заявки (проверка) ═══════════════════════
 
 
-async def build_review_view(
+def _forum_value(value: str) -> str:
+    value = (value or "").strip()
+    # Ссылку не экранируем — иначе она перестанет быть кликабельной
+    if value.startswith(("http://", "https://")) and " " not in value:
+        return v2.clip(value, 200)
+    return v2.esc(v2.clip(value, 200))
+
+
+async def _status_block(repo, guild: discord.Guild, request: dict) -> str:
+    status = request.get("status", "pending")
+    by = f"<@{request['finished_by']}>" if request.get("finished_by") else "—"
+    when = core.discord_ts(core.sqlite_ts(request.get("finished_at")), "R")
+    if status == "approved":
+        if request.get("applied_preset_id"):
+            preset = await repo.get_preset(guild.id, request["applied_preset_id"])
+            name = preset["name"] if preset else f"#{request['applied_preset_id']}"
+            line = f"🟢 **Выдан пресет «{v2.esc(name)}»** — {by}, {when}"
+        else:
+            line = f"🟢 **Выполнено** — {by}, {when}"
+    elif status == "rejected":
+        line = (f"🔴 **Отклонено** — {by}, {when}\n"
+                f"**Причина:** {v2.esc(request.get('reject_reason') or '—')}")
+    elif status == "deleted":
+        line = "⚫ **Заявка закрыта** (карточка была удалена)"
+    else:
+        created = core.discord_ts(core.sqlite_ts(request.get("created_at")), "R")
+        line = f"🟡 **На рассмотрении** · подана {created}" if request.get("created_at") \
+            else "🟡 **На рассмотрении**"
+    if request.get("outcome_note"):
+        line += f"\n-# ⚠️ {v2.esc(v2.clip(request['outcome_note'], 500))}"
+    return line
+
+
+STATUS_COLOR = {
+    "pending": v2.COLOR_PENDING,
+    "approved": v2.COLOR_OK,
+    "rejected": v2.COLOR_ERROR,
+}
+
+
+async def render_card(
     repo: FactionRequestsRepository,
     guild: discord.Guild,
-    category_id: Optional[int] = None,
+    request: dict,
+    nav_category=_UNSET,
     page: int = 0,
-) -> discord.ui.View:
-    view = discord.ui.View(timeout=None)
-    for action in ("done", "reject", "nick", "settings"):
-        view.add_item(ReviewActionButton(action))
-    select = PresetNavSelect(category_id, page)
-    total_pages = await select.load(repo, guild)
-    view.add_item(select)
-    if total_pages > 1:
-        view.add_item(PresetPageButton(category_id, page, "p", disabled=page <= 0))
-        view.add_item(PresetPageButton(category_id, page, "n", disabled=page >= total_pages - 1))
-    return view
+) -> discord.ui.LayoutView:
+    """
+    Нарисовать карточку заявки целиком из строки БД.
+    nav_category — уровень каскада пресетов; по умолчанию отдел, выбранный игроком.
+    """
+    snap = request.get("snapshot") or {}
+    settings = await repo.get_settings(guild.id)
+    forum_label = settings.forum_label_text if settings else "Форумный аккаунт"
+    uid = request["user_id"]
+    department = await repo.category_path(guild.id, request.get("category_id"))
+
+    header = (f"## Запрос ролей\n**{v2.esc(snap.get('display_name') or 'Игрок')}** · "
+              f"<@{uid}> · `{uid}`")
+    header_item: discord.ui.Item
+    if snap.get("avatar_url"):
+        header_item = discord.ui.Section(
+            v2.text(header), accessory=discord.ui.Thumbnail(snap["avatar_url"])
+        )
+    else:
+        header_item = v2.text(header)
+
+    body = "\n".join([
+        f"**Персонаж:** {v2.esc(v2.clip(request.get('ic_nickname'), 64))}",
+        f"**OOC:** {v2.esc(v2.clip(request.get('ooc_nickname'), 32))}",
+        f"**Отдел:** {v2.esc(department) if department else 'не выбран'}",
+        f"**Должность и роли:**\n>>> {v2.esc(v2.clip(request.get('requested_roles'), 300))}",
+    ])
+    forum = f"**{v2.esc(forum_label)}:** {_forum_value(request.get('forum_account'))}"
+
+    role_ids = snap.get("role_ids")
+    if role_ids is None:
+        roles_line = "неизвестно"
+    elif role_ids:
+        roles_line = " ".join(f"<@&{r}>" for r in role_ids)
+    else:
+        roles_line = "нет"
+    meta = [
+        f"-# На сервере с {core.discord_ts(snap.get('joined_at'), 'f')} · "
+        f"Discord с {core.discord_ts(snap.get('created_at'), 'D')}",
+        f"-# Роли при подаче: {v2.clip(roles_line, 1200)}",
+    ]
+    if request.get("applied_nickname"):
+        meta.append(f"-# 📝 Ник изменён на `{v2.esc(request['applied_nickname'])}`")
+
+    status = request.get("status", "pending")
+    blocks: List[v2.Block] = [
+        header_item, v2.sep(), body, forum, "\n".join(meta), v2.sep(large=True),
+        await _status_block(repo, guild, request),
+    ]
+
+    if status == "pending":
+        if nav_category is _UNSET:
+            nav_category = request.get("category_id")
+            if nav_category is not None and await repo.get_category(guild.id, nav_category) is None:
+                nav_category = None
+        blocks.append(v2.row(*(ReviewActionButton(a) for a in ("done", "reject", "nick", "settings"))))
+        select = PresetNavSelect(nav_category, page)
+        total_pages = await select.load(repo, guild)
+        blocks.append(v2.row(select))
+        if total_pages > 1:
+            blocks.append(v2.row(
+                PresetPageButton(nav_category, select.page, "p", disabled=select.page <= 0),
+                PresetPageButton(nav_category, select.page, "n", disabled=select.page >= total_pages - 1),
+            ))
+
+    return v2.panel(*blocks, color=STATUS_COLOR.get(status))
+
+
+async def refresh_card(repo, guild: discord.Guild, card: discord.Message, **nav) -> None:
+    """Перерисовать карточку по текущему состоянию заявки в БД."""
+    request = await repo.get_request(card.id)
+    if request is None:
+        return
+    try:
+        await card.edit(view=await render_card(repo, guild, request, **nav),
+                        allowed_mentions=v2.NO_MENTIONS)
+    except discord.HTTPException as e:
+        logger.warning(f"[{guild.id}] Не удалось обновить карточку {card.id}: {e}")
 
 
 async def load_request_context(interaction: discord.Interaction):
@@ -283,35 +436,21 @@ async def load_request_context(interaction: discord.Interaction):
     return repo, settings, request
 
 
-async def close_card(
-    message: discord.Message, *, color: discord.Color, footer: str
-) -> Optional[discord.Embed]:
-    """Перекрасить карточку, подписать и убрать компоненты."""
-    embed = message.embeds[0] if message.embeds else discord.Embed(title="Заявка")
-    embed.color = color
-    embed.set_footer(text=footer[:2048])
-    try:
-        await message.edit(embed=embed, view=None)
-    except discord.HTTPException as e:
-        logger.warning(f"Не удалось обновить карточку заявки {message.id}: {e}")
-    return embed
-
-
 class ReviewActionButton(
     discord.ui.DynamicItem[discord.ui.Button],
     template=r"fr:act:(?P<action>done|reject|nick|settings)",
 ):
     LOOK = {
-        "done": ("Выполнено", discord.ButtonStyle.green, None),
-        "reject": ("Отклонить", discord.ButtonStyle.red, None),
-        "nick": ("Изменить никнейм", discord.ButtonStyle.blurple, None),
+        "done": ("Выполнено", discord.ButtonStyle.green, "✅"),
+        "reject": ("Отклонить", discord.ButtonStyle.red, "✖️"),
+        "nick": ("Изменить никнейм", discord.ButtonStyle.blurple, "📝"),
         "settings": ("Настройки", discord.ButtonStyle.gray, "⚙️"),
     }
 
     def __init__(self, action: str):
         label, style, emoji = self.LOOK[action]
         super().__init__(
-            discord.ui.Button(label=label, style=style, emoji=emoji, custom_id=f"fr:act:{action}", row=0)
+            discord.ui.Button(label=label, style=style, emoji=emoji, custom_id=f"fr:act:{action}")
         )
         self.action = action
 
@@ -321,7 +460,8 @@ class ReviewActionButton(
 
     async def callback(self, interaction: discord.Interaction):
         if self.action == "settings":
-            await self._open_settings(interaction)
+            from bot.ui.faction_settings import open_settings_menu
+            await open_settings_menu(interaction)
             return
         ctx = await load_request_context(interaction)
         if ctx is None:
@@ -334,10 +474,6 @@ class ReviewActionButton(
         elif self.action == "nick":
             await self._nick(interaction, request)
 
-    async def _open_settings(self, interaction: discord.Interaction):
-        from bot.ui.faction_settings import open_settings_menu
-        await open_settings_menu(interaction)
-
     async def _done(self, interaction, repo, request):
         """Закрыть заявку без выдачи ролей ботом (роли выданы вручную)."""
         if not await repo.finish_request(
@@ -346,11 +482,7 @@ class ReviewActionButton(
             await reply(interaction, "ℹ️ Эта заявка уже обработана.")
             return
         await interaction.response.defer()
-        await close_card(
-            interaction.message,
-            color=discord.Color.green(),
-            footer=f"Выполнено: {interaction.user.display_name}",
-        )
+        await refresh_card(repo, interaction.guild, interaction.message)
         user = await resolve_user(interaction.client, request["user_id"])
         delivered = await dm_user(
             user, f"✅ Ваш запрос ролей на сервере **{interaction.guild.name}** выполнен."
@@ -361,9 +493,7 @@ class ReviewActionButton(
     async def _reject(self, interaction, repo, request):
         reasons = await repo.list_reasons(interaction.guild.id)
         view = RejectReasonView(interaction.message, request, reasons)
-        await interaction.response.send_message(
-            "Выберите причину отказа:", view=view, ephemeral=True
-        )
+        await interaction.response.send_message(view=view, ephemeral=True)
 
     async def _nick(self, interaction, request):
         member = await resolve_member(interaction.guild, request["user_id"])
@@ -372,11 +502,7 @@ class ReviewActionButton(
             return
         new_nick = core.build_nickname(request["ic_nickname"] or "", request["ooc_nickname"] or "")
         view = ConfirmNicknameView(interaction.message, member, new_nick)
-        await interaction.response.send_message(
-            f"**Изменение никнейма**\nСейчас: `{member.display_name}`\nСтанет: `{new_nick}`",
-            view=view,
-            ephemeral=True,
-        )
+        await interaction.response.send_message(view=view, ephemeral=True)
 
 
 def _pack(category_id: Optional[int]) -> str:
@@ -399,7 +525,6 @@ class PresetNavSelect(
                 custom_id=f"fr:nav:{_pack(category_id)}:{page}",
                 placeholder="Выберите пресет ролей…",
                 options=[discord.SelectOption(label="…", value="none")],
-                row=1,
             )
         )
         self.category_id = category_id
@@ -441,7 +566,7 @@ class PresetNavSelect(
             ))
 
         path = await repo.category_path(guild.id, self.category_id)
-        placeholder = path or "Выберите пресет ролей…"
+        placeholder = f"📂 {path}" if path else "Выберите пресет ролей…"
         if total_pages > 1:
             placeholder += f" (стр. {self.page + 1}/{total_pages})"
         self.item.options = options
@@ -466,8 +591,8 @@ class PresetNavSelect(
                 target = cat["parent_id"] if cat else None
             else:
                 target = int(value[4:])
-            view = await build_review_view(repo, guild, target, 0)
-            await interaction.response.edit_message(view=view)
+            view = await render_card(repo, guild, request, target, 0)
+            await interaction.response.edit_message(view=view, allowed_mentions=v2.NO_MENTIONS)
             return
 
         if value.startswith("preset_"):
@@ -482,16 +607,8 @@ class PresetNavSelect(
                 group_role_id=preset.get("group_role_id"),
                 preset_role_ids=preset["role_ids"],
             )
-            names = core.format_role_names(guild, role_ids)
-            roles_list = "\n".join(f"— {n}" for n in names) or "— (пусто)"
             view = ConfirmPresetView(interaction.message, request, preset, role_ids)
-            await interaction.response.send_message(
-                f"Пресет **{preset['name']}**. Игроку <@{request['user_id']}> будут выданы роли:\n"
-                f"{roles_list}",
-                view=view,
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await interaction.response.send_message(view=view, ephemeral=True)
 
 
 class PresetPageButton(
@@ -505,7 +622,6 @@ class PresetPageButton(
                 style=discord.ButtonStyle.gray,
                 custom_id=f"fr:page:{_pack(category_id)}:{page}:{direction}",
                 disabled=disabled,
-                row=2,
             )
         )
         self.category_id = category_id
@@ -520,16 +636,16 @@ class PresetPageButton(
         ctx = await load_request_context(interaction)
         if ctx is None:
             return
-        repo = ctx[0]
+        repo, _, request = ctx
         target = self.page - 1 if self.direction == "p" else self.page + 1
-        view = await build_review_view(repo, interaction.guild, self.category_id, max(0, target))
-        await interaction.response.edit_message(view=view)
+        view = await render_card(repo, interaction.guild, request, self.category_id, max(0, target))
+        await interaction.response.edit_message(view=view, allowed_mentions=v2.NO_MENTIONS)
 
 
 # ─────────────────────────── Подтверждение пресета ───────────────────────────
 
 
-class ConfirmPresetView(discord.ui.View):
+class ConfirmPresetView(discord.ui.LayoutView):
     def __init__(self, card: discord.Message, request: dict, preset: dict, role_ids: List[int]):
         super().__init__(timeout=120)
         self.card = card
@@ -537,29 +653,39 @@ class ConfirmPresetView(discord.ui.View):
         self.preset = preset
         self.role_ids = role_ids
 
-    @discord.ui.button(label="Выдать", style=discord.ButtonStyle.green)
-    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        confirm = discord.ui.Button(label="Выдать", emoji="✅", style=discord.ButtonStyle.green)
+        cancel = discord.ui.Button(label="Отмена", style=discord.ButtonStyle.gray)
+        confirm.callback = self.confirm
+        cancel.callback = self.cancel
+        roles = v2.bullet_list(f"<@&{r}>" for r in role_ids)
+        self.add_item(v2.container(
+            f"### Выдать пресет «{v2.esc(preset['name'])}»?\n"
+            f"Игроку <@{request['user_id']}> будут выданы роли:\n{roles}",
+            v2.row(confirm, cancel),
+            color=v2.COLOR_PENDING,
+        ))
+
+    async def confirm(self, interaction: discord.Interaction):
         await interaction.response.defer()
         client = interaction.client
         guild = interaction.guild
         repo = repo_of(client)
         settings = await repo.get_settings(guild.id)
         if not core.is_reviewer(settings, interaction.user):
-            await interaction.edit_original_response(content="❌ Нет прав.", view=None)
+            await interaction.edit_original_response(view=v2.fail("Нет прав на обработку заявок."))
             return
 
         member = await resolve_member(guild, self.request["user_id"])
         if member is None:
             await interaction.edit_original_response(
-                content="❌ Игрок больше не на сервере фракции. Отклоните заявку.", view=None
+                view=v2.fail("Игрок больше не на сервере фракции. Отклоните заявку.")
             )
             return
         if not await is_member_of_main(client, member.id):
-            await interaction.edit_original_response(
-                content="❌ Игрок не состоит в Discord САЕС — роли выдать нельзя. "
-                        "Отклоните заявку или попросите игрока вступить.",
-                view=None,
-            )
+            await interaction.edit_original_response(view=v2.fail(
+                "Игрок не состоит в Discord САЕС — роли выдать нельзя. "
+                "Отклоните заявку или попросите игрока вступить."
+            ))
             return
 
         # Захватываем заявку атомарно: второй проверяющий получит «уже обработана»
@@ -569,7 +695,7 @@ class ConfirmPresetView(discord.ui.View):
             finished_by=interaction.user.id,
             applied_preset_id=self.preset["preset_id"],
         ):
-            await interaction.edit_original_response(content="ℹ️ Заявку уже обработали.", view=None)
+            await interaction.edit_original_response(view=v2.notice("ℹ️ Заявку уже обработали."))
             return
 
         result = await core.grant_roles(
@@ -579,21 +705,16 @@ class ConfirmPresetView(discord.ui.View):
         if not result.any_success:
             # Ничего не выдано — возвращаем заявку в очередь, чтобы её не потерять
             await repo.reopen_request(self.request["message_id"])
-            await interaction.edit_original_response(
-                content="❌ Ни одна роль не выдана, заявка осталась открытой:\n"
-                        + "\n".join(f"— {f}" for f in result.failed),
-                view=None,
-            )
+            await interaction.edit_original_response(view=v2.fail(
+                "Ни одна роль не выдана, заявка осталась открытой:\n" + v2.bullet_list(result.failed)
+            ))
             return
 
-        granted = [r.name for r in result.granted]
-        footer = f"Пресет «{self.preset['name']}» выдан: {interaction.user.display_name}"
         if result.failed:
-            footer += f"\n⚠ Не выдано: {', '.join(result.failed)}"
-        embed = await close_card(self.card, color=discord.Color.green(), footer=footer)
-        if embed is not None:
-            await repo.set_request_embed(self.card.id, embed.to_dict())
+            await repo.set_outcome_note(self.card.id, "Не выдано: " + ", ".join(result.failed))
+        await refresh_card(repo, guild, self.card)
 
+        granted = [r.name for r in result.granted]
         dm = f"✅ Ваш запрос ролей на сервере **{guild.name}** одобрен."
         if granted:
             dm += f"\nВыданы роли: {', '.join(granted)}"
@@ -601,22 +722,21 @@ class ConfirmPresetView(discord.ui.View):
             dm += "\nЧасть ролей не выдана автоматически — обратитесь к руководству фракции."
         delivered = await dm_user(member, dm)
 
-        lines = [f"✅ Выдано: {', '.join(granted) or '—'}"]
+        lines = [f"**Выдано:** {', '.join(r.mention for r in result.granted) or '—'}"]
         if result.already_had:
-            lines.append(f"Уже были: {', '.join(r.name for r in result.already_had)}")
+            lines.append(f"**Уже были:** {', '.join(r.mention for r in result.already_had)}")
         if result.failed:
-            lines.append("⚠️ Не выдано:\n" + "\n".join(f"— {f}" for f in result.failed))
+            lines.append("**⚠️ Не выдано:**\n" + v2.bullet_list(result.failed))
         if not delivered:
-            lines.append("⚠️ ЛС игрока закрыты — уведомление не доставлено.")
-        await interaction.edit_original_response(content="\n".join(lines), view=None)
+            lines.append("-# ⚠️ ЛС игрока закрыты — уведомление не доставлено.")
+        await interaction.edit_original_response(view=v2.ok("\n".join(lines), "Роли выданы"))
         logger.info(
             f"[{guild.id}] Заявка {self.card.id}: пресет {self.preset['preset_id']} выдан "
             f"{member.id} проверяющим {interaction.user.id}; failed={len(result.failed)}"
         )
 
-    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.gray)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(content="Отменено.", view=None)
+    async def cancel(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(view=v2.notice("Отменено."))
 
 
 # ─────────────────────────────── Отказ ───────────────────────────────
@@ -629,50 +749,58 @@ async def apply_rejection(
     reason: str,
     dm_template: Optional[str] = None,
 ) -> None:
-    """Закрыть заявку отказом. interaction должен быть ещё без ответа."""
+    """
+    Закрыть заявку отказом. interaction — из эфемерного окна выбора причины
+    (выбор в списке или отправка формы), ещё без ответа: результат заменяет окно.
+    """
     repo = repo_of(interaction.client)
     if not await repo.finish_request(
         request["message_id"], status="rejected",
         finished_by=interaction.user.id, reject_reason=reason,
     ):
-        await reply(interaction, "ℹ️ Заявку уже обработали.")
+        await interaction.response.edit_message(view=v2.notice("ℹ️ Заявку уже обработали."))
         return
-    await interaction.response.defer(ephemeral=True)
-    embed = await close_card(
-        card, color=discord.Color.red(),
-        footer=f"Отклонено: {interaction.user.display_name}. Причина: {reason}",
-    )
-    if embed is not None:
-        await repo.set_request_embed(card.id, embed.to_dict())
+    await interaction.response.defer()
+    await refresh_card(repo, interaction.guild, card)
     user = await resolve_user(interaction.client, request["user_id"])
     text = dm_template or (
         f"❌ Ваш запрос ролей на сервере **{interaction.guild.name}** отклонён.\nПричина: {reason}"
     )
     delivered = await dm_user(user, text)
-    note = "" if delivered else "\n⚠️ ЛС игрока закрыты — уведомление не доставлено."
-    await interaction.followup.send(f"Заявка отклонена. Причина: {reason}{note}", ephemeral=True)
+    body = f"**Причина:** {v2.esc(reason)}"
+    if not delivered:
+        body += "\n-# ⚠️ ЛС игрока закрыты — уведомление не доставлено."
+    await interaction.edit_original_response(view=v2.notice(body, title="Заявка отклонена",
+                                                            color=v2.COLOR_ERROR))
 
 
-class RejectReasonView(discord.ui.View):
+class RejectReasonView(discord.ui.LayoutView):
     def __init__(self, card: discord.Message, request: dict, reasons: List[dict]):
         super().__init__(timeout=300)
         self.card = card
         self.request = request
         self.reasons = {str(r["reason_id"]): r for r in reasons}
         options = [
-            discord.SelectOption(label=r["reason_text"][:100], value=str(r["reason_id"]), emoji="📋")
+            discord.SelectOption(
+                label=r["reason_text"][:100], value=str(r["reason_id"]),
+                emoji="✉️" if r.get("dm_template") else "📋",
+            )
             for r in reasons[: MAX_SELECT_OPTIONS - 1]
         ]
         options.append(discord.SelectOption(
             label="Свой текст…", value="custom", emoji="✏️", description="Написать причину вручную"
         ))
-        select = discord.ui.Select(placeholder="Причина отказа…", options=options)
-        select.callback = self._on_select
-        self.add_item(select)
-        self._select = select
+        self.select = discord.ui.Select(placeholder="Причина отказа…", options=options)
+        self.select.callback = self._on_select
+        self.add_item(v2.container(
+            f"### Отклонить заявку <@{request['user_id']}>\nВыберите причину — игрок получит её в ЛС.\n"
+            "-# ✉️ — у причины свой текст сообщения.",
+            v2.row(self.select),
+            color=v2.COLOR_ERROR,
+        ))
 
     async def _on_select(self, interaction: discord.Interaction):
-        value = self._select.values[0]
+        value = self.select.values[0]
         if value == "custom":
             await interaction.response.send_modal(RejectModal(self.card, self.request))
             return
@@ -685,18 +813,19 @@ class RejectReasonView(discord.ui.View):
         )
 
 
-class RejectModal(discord.ui.Modal, title="Причина отказа"):
-    reason = discord.ui.TextInput(
-        label="Причина отказа",
-        style=discord.TextStyle.long,
-        placeholder="Например: недостаточно информации",
-        max_length=300,
-    )
-
+class RejectModal(discord.ui.Modal):
     def __init__(self, card: discord.Message, request: dict):
-        super().__init__()
+        super().__init__(title="Причина отказа")
         self.card = card
         self.request = request
+        self.reason = discord.ui.TextInput(
+            style=discord.TextStyle.long, placeholder="Например: недостаточно информации",
+            max_length=300,
+        )
+        self.add_item(discord.ui.Label(
+            text="Причина отказа", description="Игрок получит её в личные сообщения",
+            component=self.reason,
+        ))
 
     async def on_submit(self, interaction: discord.Interaction):
         await apply_rejection(interaction, self.card, self.request, self.reason.value.strip())
@@ -709,44 +838,42 @@ class RejectModal(discord.ui.Modal, title="Причина отказа"):
 # ─────────────────────────────── Никнейм ───────────────────────────────
 
 
-class ConfirmNicknameView(discord.ui.View):
+class ConfirmNicknameView(discord.ui.LayoutView):
     def __init__(self, card: discord.Message, member: discord.Member, new_nick: str):
         super().__init__(timeout=180)
         self.card = card
         self.member = member
         self.new_nick = new_nick
+        confirm = discord.ui.Button(label="Изменить", emoji="📝", style=discord.ButtonStyle.green)
+        cancel = discord.ui.Button(label="Отмена", style=discord.ButtonStyle.gray)
+        confirm.callback = self.confirm
+        cancel.callback = self.cancel
+        self.add_item(v2.container(
+            "### Изменить никнейм\n"
+            f"**Сейчас:** `{v2.esc(member.display_name)}`\n**Станет:** `{v2.esc(new_nick)}`",
+            v2.row(confirm, cancel),
+            color=v2.COLOR_INFO,
+        ))
 
-    @discord.ui.button(label="Изменить", style=discord.ButtonStyle.green)
-    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def confirm(self, interaction: discord.Interaction):
         try:
             await self.member.edit(nick=self.new_nick, reason=f"Заявка на роли, {interaction.user}")
         except discord.Forbidden:
-            await interaction.response.edit_message(
-                content="❌ У бота нет прав менять ник этому игроку (роль игрока выше роли бота?).",
-                view=None,
-            )
+            await interaction.response.edit_message(view=v2.fail(
+                "У бота нет прав менять ник этому игроку (роль игрока выше роли бота?)."
+            ))
             return
         except discord.HTTPException as e:
-            await interaction.response.edit_message(content=f"❌ Ошибка Discord: {e}", view=None)
+            await interaction.response.edit_message(view=v2.fail(f"Ошибка Discord: {e}"))
             return
 
+        await interaction.response.edit_message(view=v2.ok(f"Никнейм изменён на `{v2.esc(self.new_nick)}`"))
         repo = repo_of(interaction.client)
-        await repo.mark_nickname_changed(self.card.id)
-        if self.card.embeds:
-            embed = self.card.embeds[0]
-            core.set_nick_status(embed, f"{core.NICK_CHANGED}: `{self.new_nick}`")
-            try:
-                await self.card.edit(embed=embed)
-                await repo.set_request_embed(self.card.id, embed.to_dict())
-            except discord.HTTPException:
-                pass
-        await interaction.response.edit_message(
-            content=f"✅ Никнейм изменён на `{self.new_nick}`", view=None
-        )
+        await repo.set_applied_nickname(self.card.id, self.new_nick)
+        await refresh_card(repo, interaction.guild, self.card)
 
-    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.gray)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(content="Отменено.", view=None)
+    async def cancel(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(view=v2.notice("Отменено."))
 
 
-DYNAMIC_ITEMS = (ReviewActionButton, PresetNavSelect, PresetPageButton)
+DYNAMIC_ITEMS = (EntryButton, ReviewActionButton, PresetNavSelect, PresetPageButton)

@@ -19,7 +19,8 @@ from discord.ext import commands, tasks
 
 from bot.core import faction_requests as core
 from bot.database.faction_requests import FactionRequestsRepository
-from bot.ui.faction_requests import DYNAMIC_ITEMS, RequestEntryView, entry_embed
+from bot.ui import v2
+from bot.ui.faction_requests import DYNAMIC_ITEMS, entry_view
 from bot.ui.faction_settings import FactionSetupPage, open_settings_menu, show
 from bot.utils.logger import get_logger
 
@@ -59,19 +60,22 @@ async def place_entry_message(bot, guild: discord.Guild) -> Tuple[bool, str]:
     if not isinstance(channel, discord.TextChannel):
         return False, "Канал кнопки не найден."
 
-    embed = entry_embed(guild)
-    view = RequestEntryView()
+    view = entry_view(guild)
     if settings.button_message_id:
         try:
             message = await channel.fetch_message(settings.button_message_id)
-            await message.edit(embed=embed, view=view)
-            return True, f"Сообщение с кнопкой обновлено в {channel.mention}."
+            if message.flags.components_v2:
+                await message.edit(view=view)
+                return True, f"Сообщение с кнопкой обновлено в {channel.mention}."
+            # Сообщение старого формата (embed) нельзя перевести на V2 правкой —
+            # удаляем и публикуем заново
+            await message.delete()
         except discord.NotFound:
             pass
         except discord.HTTPException as e:
             logger.warning(f"[{guild.id}] Не удалось обновить сообщение с кнопкой: {e}")
     try:
-        message = await channel.send(embed=embed, view=view)
+        message = await channel.send(view=view)
     except discord.Forbidden:
         return False, f"У бота нет прав писать в {channel.mention}."
     except discord.HTTPException as e:
@@ -135,22 +139,28 @@ class FactionCommands(app_commands.Group):
         if not requests:
             await interaction.response.send_message(f"У {member.mention} нет заявок.", ephemeral=True)
             return
-        embed = discord.Embed(title=f"Заявки: {member.display_name}", color=discord.Color.blurple())
+        blocks = [f"## 🔎 Заявки: {v2.esc(member.display_name)}\n-# Последние {len(requests)}, новые сверху"]
         for req in requests:
-            lines = [STATUS_LABEL.get(req["status"], req["status"]), f"Создана: {req['created_at']} UTC"]
+            created = core.discord_ts(core.sqlite_ts(req.get("created_at")), "f")
+            link = f"https://discord.com/channels/{req['guild_id']}/{req['channel_id']}/{req['message_id']}"
+            lines = [f"**{STATUS_LABEL.get(req['status'], req['status'])}** · {created} · [карточка]({link})"]
             if req.get("ic_nickname"):
-                lines.append(f"Ник: {req['ic_nickname']} ({req.get('ooc_nickname') or '—'})")
-            if req.get("finished_by"):
-                lines.append(f"Обработал: <@{req['finished_by']}>")
+                lines.append(f"Ник: {v2.esc(req['ic_nickname'])} ({v2.esc(req.get('ooc_nickname') or '—')})")
+            if req.get("category_id"):
+                path = await self.repo.category_path(interaction.guild.id, req["category_id"])
+                if path:
+                    lines.append(f"Отдел: {v2.esc(path)}")
             if req.get("applied_preset_id"):
                 preset = await self.repo.get_preset(interaction.guild.id, req["applied_preset_id"])
-                lines.append(f"Пресет: {preset['name'] if preset else '#' + str(req['applied_preset_id'])}")
+                lines.append(f"Пресет: {v2.esc(preset['name']) if preset else '#' + str(req['applied_preset_id'])}")
+            if req.get("finished_by"):
+                lines.append(f"Обработал: <@{req['finished_by']}>")
             if req.get("reject_reason"):
-                lines.append(f"Причина отказа: {req['reject_reason']}")
-            link = f"https://discord.com/channels/{req['guild_id']}/{req['channel_id']}/{req['message_id']}"
-            lines.append(f"[Карточка]({link})")
-            embed.add_field(name=f"Заявка {req['message_id']}", value="\n".join(lines)[:1024], inline=False)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+                lines.append(f"Причина отказа: {v2.esc(req['reject_reason'])}")
+            blocks += [v2.sep(), v2.clip("\n".join(lines), 600)]
+        await interaction.response.send_message(
+            view=v2.panel(*blocks, color=v2.COLOR_INFO), ephemeral=True
+        )
 
     @app_commands.command(name="stats", description="Статистика заявок фракции")
     @app_commands.describe(days="За сколько дней (по умолчанию 30)")
@@ -158,18 +168,19 @@ class FactionCommands(app_commands.Group):
         if not await self._guard(interaction, manager=False):
             return
         stats = await self.repo.get_request_stats(interaction.guild.id, days)
-        embed = discord.Embed(title=f"📊 Заявки за {days} дн.", color=discord.Color.blurple())
-        embed.add_field(name="Всего", value=str(stats["total"]))
-        embed.add_field(name="Одобрено", value=str(stats["approved"]))
-        embed.add_field(name="Отклонено", value=str(stats["rejected"]))
-        embed.add_field(name="Ожидают", value=str(stats["pending"]))
+        blocks = [
+            f"## 📊 Заявки за {days} дн.",
+            v2.sep(),
+            f"**Всего:** {stats['total']}\n🟢 **Одобрено:** {stats['approved']}\n"
+            f"🔴 **Отклонено:** {stats['rejected']}\n🟡 **Ожидают:** {stats['pending']}",
+        ]
         if stats["top_reviewers"]:
-            embed.add_field(
-                name="Активные проверяющие",
-                value="\n".join(f"<@{uid}> — {cnt}" for uid, cnt in stats["top_reviewers"]),
-                inline=False,
-            )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+            blocks += [v2.sep(), "**Активные проверяющие**\n" + "\n".join(
+                f"{i}. <@{uid}> — {cnt}" for i, (uid, cnt) in enumerate(stats["top_reviewers"], 1)
+            )]
+        await interaction.response.send_message(
+            view=v2.panel(*blocks, color=v2.COLOR_INFO), ephemeral=True
+        )
 
     @app_commands.command(name="history", description="Журнал изменений пресетов")
     @app_commands.describe(preset="Название пресета (пусто — все изменения)")
@@ -182,16 +193,14 @@ class FactionCommands(app_commands.Group):
             return
         action_label = {"create": "➕ создан", "update": "✏️ изменён", "delete": "🗑️ удалён"}
         lines = [
-            f"`{r['timestamp']}` **{r['preset_name']}** {action_label.get(r['action'], r['action'])} "
-            f"— <@{r['performed_by']}>"
+            f"{core.discord_ts(core.sqlite_ts(r['timestamp']), 'f')} **{v2.esc(r['preset_name'])}** "
+            f"{action_label.get(r['action'], r['action'])} — <@{r['performed_by']}>"
             for r in rows
         ]
-        embed = discord.Embed(
-            title="📜 Журнал пресетов" + (f": {preset}" if preset else ""),
-            description="\n".join(lines)[:4000],
-            color=discord.Color.blurple(),
+        title = "## 📜 Журнал пресетов" + (f": {v2.esc(preset)}" if preset else "")
+        await interaction.response.send_message(
+            view=v2.panel(title, v2.sep(), "\n".join(lines), color=v2.COLOR_SETTINGS), ephemeral=True
         )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @history_cmd.autocomplete("preset")
     async def _preset_autocomplete(self, interaction: discord.Interaction, current: str):
@@ -217,7 +226,6 @@ class FactionRequestsCog(commands.Cog):
     async def cog_load(self):
         if getattr(self.bot, "faction_requests", None) is None:
             self.bot.faction_requests = FactionRequestsRepository(self.bot.db)
-        self.bot.add_view(RequestEntryView())
         self.bot.add_dynamic_items(*DYNAMIC_ITEMS)
         self.reminder_task.start()
         logger.info("FactionRequestsCog загружен (кнопка и карточки зарегистрированы)")
