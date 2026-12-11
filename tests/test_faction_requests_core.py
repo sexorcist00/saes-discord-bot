@@ -164,8 +164,28 @@ def test_parse_role_id():
         core.parse_role_id("abc")
 
 
-def test_set_nick_status_replaces_field():
-    embed = discord.Embed()
-    embed.add_field(name=core.FIELD_NICK, value=core.NICK_UNCHANGED)
-    core.set_nick_status(embed, "done")
-    assert len(embed.fields) == 1 and embed.fields[0].value == "done"
+def test_make_snapshot():
+    from datetime import datetime, timezone
+    user = MagicMock()
+    user.display_name = "John"
+    user.display_avatar.url = "https://cdn/avatar.png"
+    user.created_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    m = MagicMock()
+    m.joined_at = datetime(2024, 5, 1, tzinfo=timezone.utc)
+    everyone = role(1)
+    everyone.is_default.return_value = True
+    low, high = role(2), role(3)
+    low.is_default.return_value = high.is_default.return_value = False
+    m.roles = [everyone, low, high]
+    snap = core.make_snapshot(user, m)
+    assert snap["display_name"] == "John" and snap["avatar_url"] == "https://cdn/avatar.png"
+    assert snap["role_ids"] == [3, 2]  # сверху вниз, без @everyone
+    assert snap["joined_at"] == int(datetime(2024, 5, 1, tzinfo=timezone.utc).timestamp())
+    assert core.make_snapshot(user, None)["role_ids"] is None
+
+
+def test_sqlite_ts_and_discord_ts():
+    assert core.sqlite_ts("1970-01-01 00:01:40") == 100
+    assert core.sqlite_ts(None) is None and core.sqlite_ts("garbage") is None
+    assert core.discord_ts(100, "R") == "<t:100:R>"
+    assert core.discord_ts(None) == "неизвестно"

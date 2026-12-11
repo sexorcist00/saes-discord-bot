@@ -58,7 +58,11 @@ def no_role_checks():
         yield
 
 
-async def test_all_pages_render(repo, no_role_checks):
+def texts(view) -> str:
+    return "\n".join(i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay))
+
+
+async def test_all_pages_build(repo, no_role_checks):
     g = fake_guild()
     await repo.update_settings(GID, review_channel_id=10, reviewer_role_ids=[7],
                                manager_role_ids=[8], base_role_id=3)
@@ -70,30 +74,36 @@ async def test_all_pages_render(repo, no_role_checks):
                                    category_id=sub, group_role_id=9)
     reason_id = (await repo.list_reasons(GID))[0]["reason_id"]
 
+    async def noop(i):
+        return fs.HomePage(1, g)
+
     pages = [
         fs.HomePage(1, g),
         fs.FactionSetupPage(1, g),
         fs.FactionSetupPage(1, g, standalone=True),
         fs.ManagersPage(1, g),
+        fs.ConfirmPage(1, g, text="?", on_confirm=noop, back=lambda: fs.HomePage(1, g)),
         fs.CategoriesPage(1, g),
         fs.CategoriesPage(1, g, root),
         fs.CategoryPage(1, g, root),
         fs.CategoryPage(1, g, sub),
+        fs.CategoryPage(1, g, 999999),
         fs.PresetsPage(1, g),
-        fs.NewPresetPage(1, g),
         fs.PresetPage(1, g, pid),
         fs.PresetPage(1, g, 999999),
         fs.ReasonsPage(1, g),
         fs.ReasonPage(1, g, reason_id),
+        fs.ReasonPage(1, g, 999999),
     ]
     for page in pages:
-        embed = await page.render(repo)
-        assert isinstance(embed, discord.Embed), type(page).__name__
-        assert len(page.children) <= 25
-        # Повторный рендер не дублирует компоненты
-        n = len(page.children)
-        await page.render(repo)
-        assert len(page.children) == n, type(page).__name__
+        await page.build(repo)
+        name = type(page).__name__
+        assert isinstance(page, discord.ui.LayoutView), name
+        assert page.total_children_count <= 40, name
+        assert sum(len(t) for t in texts(page)) <= 4000, name
+        n = page.total_children_count
+        await page.build(repo)  # повторная сборка не дублирует компоненты
+        assert page.total_children_count == n, name
 
 
 async def test_preset_page_shows_full_role_chain(repo, no_role_checks):
@@ -103,9 +113,38 @@ async def test_preset_page_shows_full_role_chain(repo, no_role_checks):
                                       department_role_id=4, created_by=1)
     pid = await repo.create_preset(GID, name="Officer", role_ids=[5], created_by=1,
                                    category_id=root, group_role_id=9)
-    embed = await fs.PresetPage(1, g, pid).render(repo)
-    chain = next(f.value for f in embed.fields if f.name.startswith("Будет выдано"))
+    page = fs.PresetPage(1, g, pid)
+    await page.build(repo)
+    body = texts(page)
+    chain = body[body.index("Будет выдано"):]
     assert chain.index("<@&3>") < chain.index("<@&4>") < chain.index("<@&9>") < chain.index("<@&5>")
+
+
+async def test_setup_page_reports_problems(repo):
+    g = fake_guild()
+    g.me.guild_permissions.manage_roles = False
+    await repo.update_settings(GID, review_channel_id=10, base_role_id=3)
+    page = fs.FactionSetupPage(1, g)
+    with patch.object(fs, "can_manage_role", AsyncMock(return_value=False)):
+        await page.build(repo)
+    body = texts(page)
+    assert "Проблемы" in body and "Канал проверки не найден" in body
+    assert "Управлять ролями" in body
+
+
+async def test_preset_create_modal_fields(repo):
+    options = await fs._category_options(repo, fake_guild(), None)
+    modal = fs.PresetCreateModal(fs.PresetsPage(1, fake_guild()), options)
+    assert [c.text for c in modal.children] == [
+        "Название", "Категория", "Роли пресета", "Групповая роль", "Описание"
+    ]
+    assert modal.roles.required and not modal.group.required
+
+
+async def test_new_root_category_modal_asks_department_role(repo):
+    page = fs.CategoriesPage(1, fake_guild())
+    assert len(fs.CategoryModal(page).children) == 3            # корень: + роль отдела
+    assert len(fs.CategoryModal(page, parent_id=5).children) == 2  # подкатегория
 
 
 async def test_page_rejects_other_users(repo):
@@ -175,6 +214,7 @@ async def test_place_entry_message_creates_then_edits(repo):
     guild.get_channel.return_value = channel
     bot = MagicMock()
     bot.faction_requests = repo
+    bot.config.get_main_invite_url.return_value = None
 
     ok, text = await place_entry_message(bot, guild)
     assert not ok and "канал" in text  # канал кнопки ещё не выбран
@@ -188,3 +228,30 @@ async def test_place_entry_message_creates_then_edits(repo):
     assert ok and "обновлено" in text
     assert channel.send.await_count == 1  # второй раз не дублирует
     sent.edit.assert_awaited_once()
+
+
+async def test_place_entry_message_replaces_legacy_embed_message(repo):
+    """Сообщение с кнопкой старого формата (embed) удаляется и публикуется заново на V2."""
+    legacy = MagicMock(id=1)
+    legacy.flags.components_v2 = False
+    legacy.delete = AsyncMock()
+    fresh = MagicMock(id=2)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.mention = "#roles"
+    channel.fetch_message = AsyncMock(return_value=legacy)
+    channel.send = AsyncMock(return_value=fresh)
+    guild = MagicMock()
+    guild.id = GID
+    guild.name = "LSPD"
+    guild.get_channel.return_value = channel
+    bot = MagicMock()
+    bot.faction_requests = repo
+    bot.config.get_main_invite_url.return_value = None
+    await repo.update_settings(GID, button_channel_id=55, button_message_id=1)
+
+    ok, _ = await place_entry_message(bot, guild)
+    assert ok
+    legacy.delete.assert_awaited_once()
+    view = channel.send.await_args.kwargs["view"]
+    assert isinstance(view, discord.ui.LayoutView)
+    assert (await repo.get_settings(GID)).button_message_id == 2

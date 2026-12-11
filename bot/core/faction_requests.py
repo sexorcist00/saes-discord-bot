@@ -21,19 +21,6 @@ from bot.utils.logger import get_logger
 
 logger = get_logger("core.faction_requests")
 
-# Названия полей карточки заявки (по ним же читаем данные обратно)
-FIELD_IC = "Игровой никнейм"
-FIELD_OOC = "OOC никнейм"
-FIELD_FORUM = "Форумный аккаунт"
-FIELD_ROLES = "Запрашиваемые роли"
-FIELD_NICK = "📝 Никнейм"
-FIELD_JOINED = "🚪 На сервере с"
-FIELD_CREATED = "📅 Аккаунт создан"
-FIELD_CURRENT_ROLES = "Текущие роли"
-
-NICK_UNCHANGED = "Не изменялся"
-NICK_CHANGED = "Изменён проверяющим"
-
 MAX_NICK_LENGTH = 32  # лимит Discord на никнейм
 
 
@@ -221,61 +208,45 @@ def build_nickname(ic: str, ooc: str) -> str:
     return nick[:MAX_NICK_LENGTH]
 
 
-def build_request_embed(
-    *,
-    user: Union[discord.Member, discord.User],
-    member: Optional[discord.Member],
-    ic_nickname: str,
-    ooc_nickname: str,
-    requested_roles: str,
-    forum_account: str,
-    forum_label: str,
-) -> discord.Embed:
-    embed = discord.Embed(
-        title="Новый запрос ролей",
-        description=f"**От {user.mention}** (ID: `{user.id}`)",
-        color=discord.Color.blue(),
-        timestamp=datetime.now(timezone.utc),
-    )
-    embed.set_author(
-        name=user.display_name,
-        icon_url=user.display_avatar.url,
-        url=f"https://discord.com/users/{user.id}",
-    )
-    embed.add_field(name=FIELD_IC, value=ic_nickname[:1024], inline=True)
-    embed.add_field(name=FIELD_OOC, value=ooc_nickname[:1024], inline=True)
-    embed.add_field(name=f"🔗 {FIELD_FORUM} ({forum_label})"[:256], value=forum_account[:1024], inline=False)
-    embed.add_field(name=FIELD_ROLES, value=requested_roles[:1024], inline=False)
-    embed.add_field(name=FIELD_NICK, value=NICK_UNCHANGED, inline=False)
-
+def make_snapshot(
+    user: Union[discord.Member, discord.User], member: Optional[discord.Member]
+) -> dict:
+    """
+    Данные игрока на момент подачи заявки. Хранятся в БД, чтобы карточка
+    перерисовывалась одинаково при любом действии проверяющего.
+    """
     joined = member.joined_at if member is not None else None
-    embed.add_field(
-        name=FIELD_JOINED,
-        value=discord.utils.format_dt(joined, "f") if joined else "Неизвестно",
-        inline=True,
+    role_ids = (
+        [r.id for r in reversed(member.roles) if not r.is_default()][:40]
+        if member is not None else None
     )
-    embed.add_field(
-        name=FIELD_CREATED,
-        value=discord.utils.format_dt(user.created_at, "D") if user.created_at else "Неизвестно",
-        inline=True,
-    )
-    if member is not None:
-        roles = [r.mention for r in reversed(member.roles) if not r.is_default()]
-        roles_text = ", ".join(roles) if roles else "Нет ролей"
+    return {
+        "display_name": user.display_name,
+        "avatar_url": user.display_avatar.url,
+        "joined_at": int(joined.timestamp()) if joined else None,
+        "created_at": int(user.created_at.timestamp()) if user.created_at else None,
+        "role_ids": role_ids,
+    }
+
+
+def sqlite_ts(value) -> Optional[int]:
+    """CURRENT_TIMESTAMP из SQLite ('YYYY-MM-DD HH:MM:SS', UTC) → unix-время."""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        dt = value
     else:
-        roles_text = "Неизвестно"
-    if len(roles_text) > 1024:
-        roles_text = roles_text[:1020] + " …"
-    embed.add_field(name=FIELD_CURRENT_ROLES, value=roles_text, inline=False)
-    return embed
+        try:
+            dt = datetime.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
 
 
-def set_nick_status(embed: discord.Embed, text: str) -> None:
-    for i, f in enumerate(embed.fields):
-        if f.name == FIELD_NICK:
-            embed.set_field_at(i, name=FIELD_NICK, value=text, inline=False)
-            return
-    embed.add_field(name=FIELD_NICK, value=text, inline=False)
+def discord_ts(unix: Optional[int], style: str = "f") -> str:
+    return f"<t:{unix}:{style}>" if unix else "неизвестно"
 
 
 def format_role_names(guild: discord.Guild, role_ids: Sequence[int]) -> List[str]:
