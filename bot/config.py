@@ -242,28 +242,17 @@ class Config:
         """Включён ли flow заявок на роли"""
         return bool(self._requests_section().get('enabled', False))
 
-    def get_request_button_channel_id(self) -> Optional[int]:
-        """ID канала, где размещается кнопка 'Получить роли' (аналог CL_REQUEST_CH)"""
-        channel_id = self._requests_section().get('button_channel_id')
-        return int(channel_id) if channel_id else None
+    def get_request_reminder_check_minutes(self) -> int:
+        """Как часто проверять висящие заявки, минут"""
+        return max(1, int(self._requests_section().get('reminder_check_minutes', 5)))
 
-    def get_request_admin_channel_id(self) -> Optional[int]:
-        """ID канала админ-ревью заявок (аналог ADM_ROLES_CH)"""
-        channel_id = self._requests_section().get('admin_channel_id')
-        return int(channel_id) if channel_id else None
+    def get_request_reminder_first_hours(self) -> float:
+        """Через сколько часов первое напоминание проверяющим"""
+        return float(self._requests_section().get('reminder_first_hours', 2))
 
-    def get_request_admin_role_ids(self) -> List[int]:
-        """ID ролей, которые могут одобрять/отклонять заявки"""
-        raw = self._requests_section().get('admin_role_ids', []) or []
-        result = []
-        for rid in raw:
-            if rid is None or str(rid).strip() == '':
-                continue
-            try:
-                result.append(int(rid))
-            except (TypeError, ValueError):
-                logger.warning(f"Некорректный ID роли админа заявок в конфиге: {rid!r}")
-        return result
+    def get_request_reminder_second_hours(self) -> float:
+        """Через сколько часов второе (последнее) напоминание"""
+        return float(self._requests_section().get('reminder_second_hours', 6))
 
     def is_auto_sync_enabled(self) -> bool:
         """Проверить включена ли автоматическая синхронизация"""

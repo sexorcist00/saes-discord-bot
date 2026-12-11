@@ -61,6 +61,9 @@ class RoleSyncBot(commands.Bot):
         # Audit-логгер важных событий (канал настраивается через /setup)
         self.audit = None
 
+        # Хранилище запросника ролей фракций (создаётся в setup_hook)
+        self.faction_requests = None
+
         # Провайдер форума и валидатор заявок (источник истины), создаются в setup_hook
         self.forum_provider = None
         self.request_validator = None
@@ -92,6 +95,10 @@ class RoleSyncBot(commands.Bot):
             await self.role_mapper.initialize()
             logger.info("Общий RoleMapper инициализирован")
 
+            # Хранилище запросника ролей фракций (поверх того же подключения)
+            from bot.database.faction_requests import FactionRequestsRepository
+            self.faction_requests = FactionRequestsRepository(self.db)
+
             # Провайдер форума + валидатор заявок (источник истины).
             # Независимы от ObjMapper API.
             from bot.core.forum_provider import create_forum_provider
@@ -120,12 +127,12 @@ class RoleSyncBot(commands.Bot):
         await self.load_extension("bot.cogs.membership")
         logger.info("Все cogs загружены успешно")
 
-        # Flow заявок на роли (опционально)
+        # Запросник ролей фракций (опционально): /faction на фракционных серверах
         if self.config.is_requests_enabled():
-            await self.load_extension("bot.cogs.requests")
-            logger.info("Flow заявок на роли включён")
+            await self.load_extension("bot.cogs.faction_requests")
+            logger.info("Запросник ролей фракций включён")
         else:
-            logger.info("Flow заявок на роли отключён в конфиге")
+            logger.info("Запросник ролей фракций отключён в конфиге")
 
         # ObjMapper: команда выдачи токена + HTTP API авторизации (опционально)
         if self.config.is_objmapper_enabled():
