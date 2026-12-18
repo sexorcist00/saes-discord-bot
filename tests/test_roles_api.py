@@ -29,7 +29,7 @@ async def client():
     guild = Mock(id=GID, unavailable=False, fetch_member=AsyncMock(return_value=member))
     guild.name = "Server"
     guild.get_member.return_value = member
-    bot = Mock()
+    bot = Mock(is_ready=True)
     bot.get_guild.return_value = guild
     async with TestClient(TestServer(build_roles_app(bot, str(GID), "test-only"))) as c:
         c.guild = guild
@@ -92,7 +92,7 @@ async def test_discord_errors(client, error, status):
 
 
 async def test_not_ready(client):
-    client.bot.is_ready.return_value = False
+    client.bot.is_ready = False
     response = await client.post("/api/roles", headers=AUTH, json=BODY)
     assert response.status == 503
 

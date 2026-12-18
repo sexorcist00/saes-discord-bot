@@ -52,7 +52,7 @@ def build_roles_app(bot, guild_id, key):
             return _error(403, "Guild not allowed")
 
         guild = bot.get_guild(requested)
-        if not bot.is_ready() or guild is None or guild.unavailable:
+        if not bot.is_ready or guild is None or guild.unavailable:
             return _error(503, "Guild unavailable")
         member = guild.get_member(user_id)
         if member is None:
