@@ -1,28 +1,33 @@
 """
 Cog авторизации SAES Object Helper: выдача 6-значного токена привязки игрового скрипта.
 
-Пользователь вызывает /objhelper link, получает одноразовый токен и вводит его в
-скрипте. Скрипт обменивает токен на постоянный auth_token через HTTP API
-(bot/api/server.py). Проверка членства в сервере и ролей происходит на стороне API
-в момент обмена и при каждой валидации.
+Пользователь получает одноразовый токен (командой /objhelper link или кнопкой «Получить код»
+в канале авторизации) и вводит его в скрипте. Скрипт обменивает токен на постоянный
+auth_token через HTTP API (bot/api/server.py). Проверка членства в сервере и ролей
+происходит на стороне API в момент обмена и при каждой валидации.
+
+Канал авторизации: objmapper.auth_channel_id в конфиге — бот сам размещает там сообщение
+с кнопкой при старте (если его там ещё нет). Вручную: /objhelper panel [канал].
 """
 
-import secrets
-import time
+from typing import Optional
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from bot.ui.embeds import create_info_embed, create_error_embed
+from bot.ui.objhelper_auth import (
+    ObjHelperAuthView,
+    build_panel_embed,
+    message_has_auth_button,
+    send_token,
+)
 from bot.utils.logger import get_logger
 
 logger = get_logger("cogs.objmapper")
 
-
-def _generate_token() -> str:
-    """6-значный числовой токен (как в callout)."""
-    return "".join(secrets.choice("0123456789") for _ in range(6))
+# Сколько последних сообщений канала смотреть, чтобы не дублировать кнопку при рестарте.
+PANEL_SCAN_LIMIT = 50
 
 
 class ObjMapperCog(commands.Cog):
@@ -30,9 +35,50 @@ class ObjMapperCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self._ready_event_fired = False
 
     async def cog_load(self):
-        logger.info("ObjMapperCog загружен")
+        # Постоянная кнопка «Получить код» (переживает рестарт).
+        self.bot.add_view(ObjHelperAuthView(self.bot))
+        logger.info("ObjMapperCog загружен (persistent view кнопки авторизации зарегистрирован)")
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if self._ready_event_fired:
+            return
+        self._ready_event_fired = True
+        await self._ensure_panel()
+
+    async def _find_panel(self, channel: discord.TextChannel) -> Optional[discord.Message]:
+        """Уже размещённое ботом сообщение с кнопкой в канале (среди последних)."""
+        me = self.bot.user
+        async for message in channel.history(limit=PANEL_SCAN_LIMIT):
+            if me and message.author.id == me.id and message_has_auth_button(message):
+                return message
+        return None
+
+    async def _ensure_panel(self):
+        """Разместить сообщение с кнопкой в канале из конфига, если его там ещё нет."""
+        channel_id = self.bot.config.get_objmapper_auth_channel_id()
+        if not channel_id:
+            logger.info("Канал авторизации ObjHelper не настроен — автосоздание кнопки пропущено")
+            return
+
+        channel = self.bot.get_channel(channel_id)
+        if not channel:
+            logger.warning(f"Канал авторизации ObjHelper {channel_id} не найден")
+            return
+
+        try:
+            if await self._find_panel(channel):
+                logger.info(f"Кнопка авторизации ObjHelper уже есть в канале {channel.name}")
+                return
+            await channel.send(embed=build_panel_embed(), view=ObjHelperAuthView(self.bot))
+            logger.info(f"Кнопка авторизации ObjHelper размещена в канале {channel.name}")
+        except discord.Forbidden:
+            logger.error(f"Нет прав читать/писать в канал авторизации ObjHelper {channel_id}")
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Ошибка размещения кнопки авторизации ObjHelper: {e}", exc_info=True)
 
     objmapper = app_commands.Group(
         name="objhelper", description="Авторизация скрипта SAES Object Helper"
@@ -41,54 +87,34 @@ class ObjMapperCog(commands.Cog):
     @objmapper.command(name="link", description="Получить токен для входа в SAES Object Helper")
     async def link(self, interaction: discord.Interaction):
         """Выдать одноразовый 6-значный токен привязки."""
-        await interaction.response.defer(ephemeral=True)
+        await send_token(self.bot, interaction)
 
-        ttl = self.bot.config.get_objmapper_token_ttl()
-        expires_at = int(time.time()) + ttl
-
-        # Генерируем уникальный токен (с запасом попыток на случай коллизии).
-        token = None
-        for _ in range(10):
-            candidate = _generate_token()
-            existing = await self.bot.db.get_objmapper_token(candidate)
-            if not existing:
-                token = candidate
-                break
-
-        if token is None:
-            await interaction.followup.send(
-                embed=create_error_embed(
-                    "Не удалось сгенерировать токен. Попробуйте ещё раз."
-                ),
-                ephemeral=True,
+    @objmapper.command(
+        name="panel", description="Разместить сообщение с кнопкой получения кода (админы)"
+    )
+    @app_commands.describe(channel="Канал для размещения (по умолчанию — текущий)")
+    async def panel(
+        self, interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None
+    ):
+        perms = getattr(interaction.user, "guild_permissions", None)
+        if not (perms and perms.administrator):
+            await interaction.response.send_message(
+                "❌ Команда доступна только администраторам.", ephemeral=True
             )
             return
 
+        target = channel or interaction.channel
         try:
-            await self.bot.db.create_objmapper_token(
-                str(interaction.user.id), token, str(expires_at)
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"ObjMapper: ошибка сохранения токена: {e}", exc_info=True)
-            await interaction.followup.send(
-                embed=create_error_embed("Внутренняя ошибка. Попробуйте позже."),
-                ephemeral=True,
+            await target.send(embed=build_panel_embed(), view=ObjHelperAuthView(self.bot))
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "❌ Нет прав для отправки в указанный канал.", ephemeral=True
             )
             return
-
-        minutes = max(1, ttl // 60)
-        embed = create_info_embed(
-            message=(
-                f"Ваш токен для входа в **SAES Object Helper**:\n\n"
-                f"```\n{token}\n```\n"
-                f"Введите его в окне авторизации скрипта (ник определится автоматически).\n"
-                f"Токен действует **{minutes} мин** и работает один раз.\n\n"
-                f"Никому не передавайте этот токен."
-            ),
-            title="🔑 SAES Object Helper — токен входа",
+        await interaction.response.send_message(
+            f"✅ Кнопка авторизации размещена в {target.mention}", ephemeral=True
         )
-        await interaction.followup.send(embed=embed, ephemeral=True)
-        logger.info(f"ObjMapper: выдан токен пользователю {interaction.user.id}")
+        logger.info(f"Кнопка авторизации ObjHelper размещена в {target} ({interaction.user.id})")
 
 
 async def setup(bot):
