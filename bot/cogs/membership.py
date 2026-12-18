@@ -7,8 +7,10 @@ Cog членства на сервере САЕС. Состоять в Discord �
   - /saes_sweep (главный сервер, администраторы) — массовая чистка: роли снимаются
     у всех, кого нет в САЕС; запись бессрочная. Сначала предпросмотр, потом
     подтверждение;
+  - роль выдали на фракционном сервере человеку не из САЕС (руками, в обход
+    заявки) → через несколько секунд роль снимается, запись бессрочная;
   - уведомление — в ЛС, а если ЛС закрыты, в приватной ветке на фракционном
-    сервере (bot/core/saes_notice.py);
+    сервере (bot/core/saes_notice.py); уже открытая ветка переиспользуется;
   - вход на САЕС (или на фракционный сервер, уже состоя в САЕС) → роли
     возвращаются, ветка с уведомлением удаляется;
   - хелпер проверки членства (gate перед подачей заявки на роли).
@@ -16,7 +18,7 @@ Cog членства на сервере САЕС. Состоять в Discord �
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 import discord
 from discord import app_commands
@@ -31,6 +33,7 @@ logger = get_logger("cogs.membership")
 
 SWEEP_DELAY_SECONDS = 1.2  # пауза между игроками: не выглядеть спамером для Discord
 SWEEP_PROGRESS_EVERY = 10
+GRANT_DEBOUNCE_SECONDS = 3  # роли часто выдают по одной подряд — снимаем разом, пишем один раз
 
 Removed = List[Tuple[discord.Guild, List[discord.Role]]]
 
@@ -78,6 +81,19 @@ def missing_dm(guilds: List[discord.Guild], invite: str = None) -> str:
 def missing_thread(invite: str = None) -> str:
     return ("вас нет на Discord-сервере сообщества **САЕС**, а состоять в нём обязательно, "
             f"поэтому ваши роли на этом сервере сняты.\n{_join(invite)} — роли вернутся "
+            "автоматически сразу после входа.\n-# Эту ветку видите только вы и модераторы сервера.")
+
+
+def granted_dm(guild: discord.Guild, roles: List[discord.Role], invite: str = None) -> str:
+    names = ", ".join(r.name for r in roles)
+    return (f"На сервере **{guild.name}** вам выдали роли: {names}. Но вас нет на Discord-сервере "
+            "сообщества **САЕС**, а состоять в нём обязательно, поэтому роли сняты.\n\n"
+            f"{_join(invite)} — роли вернутся автоматически сразу после входа.")
+
+
+def granted_thread(invite: str = None) -> str:
+    return ("вам выдали роли на этом сервере, но вас нет на Discord-сервере сообщества **САЕС**, "
+            f"а состоять в нём обязательно, поэтому роли сняты.\n{_join(invite)} — роли вернутся "
             "автоматически сразу после входа.\n-# Эту ветку видите только вы и модераторы сервера.")
 
 
@@ -177,6 +193,8 @@ class MembershipCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.sweep_running = False
+        self._pending_grants: Dict[Tuple[int, int], Set[int]] = {}
+        self._tasks: Set[asyncio.Task] = set()
 
     async def cog_load(self):
         if getattr(self.bot, "revoked_roles", None) is None:
@@ -205,6 +223,26 @@ class MembershipCog(commands.Cog):
 
     def _is_fraction_guild(self, guild: discord.Guild) -> bool:
         return any(g.id == guild.id for g in self._get_fraction_guilds())
+
+    async def in_saes(self, user_id: int) -> Optional[bool]:
+        """
+        Строгая проверка членства для снятия ролей: True/False — точно известно,
+        None — проверить не удалось (САЕС недоступен, ошибка Discord) — тогда
+        ничего не снимаем.
+        """
+        main = self.bot.get_guild(self.bot.config.get_main_server_id())
+        if main is None:
+            return None
+        if main.get_member(user_id) is not None:
+            return True
+        try:
+            await main.fetch_member(user_id)
+            return True
+        except discord.NotFound:
+            return False
+        except discord.HTTPException as e:
+            logger.warning(f"Не удалось проверить членство {user_id} в САЕС: {e}")
+            return None
 
     @staticmethod
     async def _member(guild: discord.Guild, user_id: int):
@@ -256,7 +294,11 @@ class MembershipCog(commands.Cog):
             member = guild.get_member(user.id)
             channel, _ = await saes_notice.notice_channel(self.bot, guild)
             thread = None
-            if member is not None and channel is not None:
+            if member is not None:
+                thread = await saes_notice.post_in_thread(
+                    guild, await self.repo.get_thread(user.id, guild.id), member, thread_text
+                )
+            if thread is None and member is not None and channel is not None:
                 thread = await saes_notice.open_notice_thread(channel, member, thread_text)
             if thread is None:
                 result.failed_guilds.append(guild)
@@ -337,7 +379,11 @@ class MembershipCog(commands.Cog):
         report = SweepReport(users_total=len(users))
         for index, (user_id, places) in enumerate(users.items(), 1):
             try:
-                if await is_member_of_main(self.bot, user_id):
+                status = await self.in_saes(user_id)
+                if status is None:
+                    report.errors.append(f"{user_id}: не удалось проверить членство в САЕС — не тронут")
+                    continue
+                if status:
                     report.joined_meanwhile += 1
                     continue
                 removed: Removed = []
@@ -378,6 +424,65 @@ class MembershipCog(commands.Cog):
     async def saes_sweep(self, interaction: discord.Interaction):
         from bot.ui.saes_sweep import open_sweep_preview
         await open_sweep_preview(self, interaction)
+
+    # ─────────────── Роли, выданные человеку не из САЕС ───────────────
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        """Роль выдали на фракционном сервере (руками, в обход заявки) — проверяем членство."""
+        if after.bot or not self._is_fraction_guild(after.guild):
+            return
+        added = {r.id for r in after.roles} - {r.id for r in before.roles}
+        if not added:
+            return
+        key = (after.guild.id, after.id)
+        first = key not in self._pending_grants
+        self._pending_grants.setdefault(key, set()).update(added)
+        if first:
+            task = asyncio.create_task(self._enforce_later(key))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    async def _enforce_later(self, key: Tuple[int, int]) -> None:
+        await asyncio.sleep(GRANT_DEBOUNCE_SECONDS)
+        role_ids = self._pending_grants.pop(key, set())
+        guild = self.bot.get_guild(key[0])
+        if guild is None or not role_ids:
+            return
+        try:
+            await self.enforce_grant(guild, key[1], role_ids)
+        except Exception as e:  # noqa: BLE001 — слушатель не должен падать
+            logger.error(f"Ошибка проверки выданных ролей {key}: {e}", exc_info=True)
+
+    async def enforce_grant(self, guild: discord.Guild, user_id: int, role_ids) -> List[discord.Role]:
+        """Снять только что выданные роли, если игрока нет в САЕС. Возвращает снятое."""
+        member = guild.get_member(user_id)
+        if member is None or member.bot or member.id == guild.owner_id \
+                or member.guild_permissions.administrator:
+            return []
+        if await self.in_saes(user_id) is not False:
+            return []
+        keep = set(self.bot.config.get_keep_role_ids())
+        current = {r.id for r in member.roles}
+        ids = [r for r in role_ids if r in current and r not in keep]
+        if not ids:
+            return []
+        roles, _ = await get_manageable_roles(guild, ids)
+        if not roles:
+            return []
+        try:
+            await member.remove_roles(*roles, reason="Роль выдана игроку не из Discord-сервера САЕС")
+        except discord.HTTPException as e:
+            logger.error(f"Не удалось снять выданные роли у {user_id} на {guild.name}: {e}")
+            return []
+        logger.info(f"{user_id} нет в САЕС — снято {len(roles)} выданных ролей на {guild.name}")
+        await self.repo.save(user_id, guild.id, [r.id for r in roles],
+                             keep_days=self.restore_days, permanent=True)
+        for role in roles:
+            await self._log(user_id, guild.id, role.id, "role_removed")
+        await self.notify(member, [(guild, roles)], granted_dm(guild, roles, self.invite),
+                          granted_thread(self.invite))
+        return roles
 
     # ─────────────────────────── Возвращение ───────────────────────────
 

@@ -109,6 +109,24 @@ async def open_notice_thread(channel: discord.TextChannel, member: discord.Membe
         return None
 
 
+async def post_in_thread(guild: discord.Guild, thread_id: Optional[int], member: discord.Member,
+                         text: str) -> Optional[discord.Thread]:
+    """Написать в уже открытую ветку игрока (архивная откроется сама). None — ветки нет."""
+    if not thread_id:
+        return None
+    thread = guild.get_thread(thread_id)
+    try:
+        if thread is None:
+            thread = await guild.fetch_channel(thread_id)
+        await thread.send(
+            f"{member.mention} {text}"[:2000],
+            allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False),
+        )
+        return thread
+    except discord.HTTPException:
+        return None
+
+
 async def delete_notice_thread(guild: discord.Guild, thread_id: Optional[int]) -> None:
     if not thread_id:
         return
