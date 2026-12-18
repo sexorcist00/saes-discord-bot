@@ -239,7 +239,7 @@ class FactionRequestsCog(commands.Cog):
     async def sync_guild_commands(self, guild: discord.Guild) -> None:
         try:
             self.bot.tree.add_command(self.commands_group, guild=guild, override=True)
-            await self.bot.tree.sync(guild=guild)
+            await self.bot.sync_guild_tree(guild)
             self._synced_guilds.add(guild.id)
             logger.info(f"/faction зарегистрирована на {guild.name} ({guild.id})")
         except discord.HTTPException as e:

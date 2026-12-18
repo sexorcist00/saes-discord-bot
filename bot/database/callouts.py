@@ -1,0 +1,317 @@
+"""
+Хранилище каллаутов: запросы в суд, прокуратуру и другие фракции из
+фракционных Discord в Telegram-беседы фракции-адресата.
+
+Фракция — это роль фракции на главном сервере САЕС (faction_role_id). К ней
+привязываются:
+  • фракционные Discord-серверы (после верификации кодом лидера);
+  • Telegram-беседы (по одноразовому коду из Discord этой фракции).
+
+Работает поверх общего подключения DatabaseOperations, как и запросник ролей.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+import aiosqlite
+
+from bot.utils.logger import get_logger
+
+logger = get_logger("database.callouts")
+
+CODE_KIND_GUILD = "guild"  # код верификации фракционного сервера (выдаёт лидер на САЕС)
+CODE_KIND_TG = "tg"        # код привязки Telegram-беседы (выдаётся в Discord фракции)
+
+
+SCHEMA = [
+    # Верифицированные фракционные серверы и созданные ботом каналы
+    """
+    CREATE TABLE IF NOT EXISTS callout_guilds (
+        guild_id INTEGER PRIMARY KEY,
+        faction_role_id INTEGER NOT NULL,
+        faction_name TEXT NOT NULL,
+        verified_by INTEGER NOT NULL,
+        verified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        category_id INTEGER,
+        requests_channel_id INTEGER,
+        lounge_channel_id INTEGER,
+        entry_message_id INTEGER
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_callout_guilds_faction ON callout_guilds(faction_role_id)",
+    # Одноразовые коды (верификация сервера и привязка беседы)
+    """
+    CREATE TABLE IF NOT EXISTS callout_codes (
+        code TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK(kind IN ('guild', 'tg')),
+        faction_role_id INTEGER NOT NULL,
+        faction_name TEXT NOT NULL,
+        created_by INTEGER NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        expires_at TIMESTAMP NOT NULL
+    )
+    """,
+    # Telegram-беседы фракций. У фракции может быть несколько бесед.
+    """
+    CREATE TABLE IF NOT EXISTS callout_chats (
+        chat_id INTEGER PRIMARY KEY,
+        faction_role_id INTEGER NOT NULL,
+        title TEXT,
+        linked_by_tg INTEGER,
+        linked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_callout_chats_faction ON callout_chats(faction_role_id)",
+    # Журнал отправленных запросов (и для кулдауна)
+    """
+    CREATE TABLE IF NOT EXISTS callout_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        target_role_id INTEGER NOT NULL,
+        target_name TEXT NOT NULL,
+        requester TEXT NOT NULL,
+        need TEXT NOT NULL,
+        description TEXT NOT NULL,
+        contact TEXT NOT NULL,
+        delivered INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_callout_requests_user ON callout_requests(user_id, created_at)",
+]
+
+
+async def create_schema(db: aiosqlite.Connection) -> None:
+    """Создать таблицы каллаутов (вызывается из initialize_database)."""
+    for sql in SCHEMA:
+        await db.execute(sql)
+
+
+@dataclass
+class CalloutGuild:
+    guild_id: int
+    faction_role_id: int
+    faction_name: str
+    verified_by: int
+    category_id: Optional[int] = None
+    requests_channel_id: Optional[int] = None
+    lounge_channel_id: Optional[int] = None
+    entry_message_id: Optional[int] = None
+
+    @classmethod
+    def from_row(cls, row) -> "CalloutGuild":
+        return cls(
+            guild_id=row["guild_id"],
+            faction_role_id=row["faction_role_id"],
+            faction_name=row["faction_name"],
+            verified_by=row["verified_by"],
+            category_id=row["category_id"],
+            requests_channel_id=row["requests_channel_id"],
+            lounge_channel_id=row["lounge_channel_id"],
+            entry_message_id=row["entry_message_id"],
+        )
+
+
+@dataclass
+class CalloutCode:
+    code: str
+    kind: str
+    faction_role_id: int
+    faction_name: str
+    created_by: int
+
+
+GUILD_CHANNEL_FIELDS = {"category_id", "requests_channel_id", "lounge_channel_id", "entry_message_id"}
+
+
+class CalloutsRepository:
+    """CRUD каллаутов поверх DatabaseOperations (общее подключение и lock)."""
+
+    def __init__(self, db_ops):
+        self._ops = db_ops
+
+    async def _execute(self, query: str, params: tuple = ()) -> aiosqlite.Cursor:
+        return await self._ops._execute(query, params)
+
+    async def _one(self, query: str, params: tuple = ()):
+        return await self._ops._fetchone(query, params)
+
+    async def _all(self, query: str, params: tuple = ()):
+        return await self._ops._fetchall(query, params)
+
+    # ───────────────────────────── Коды ─────────────────────────────
+
+    async def create_code(self, *, code: str, kind: str, faction_role_id: int, faction_name: str,
+                          created_by: int, ttl_seconds: int) -> None:
+        """
+        Сохранить новый код. Прежние неиспользованные коды того же вида для той
+        же фракции гасятся — действует только последний выданный.
+        """
+        await self._execute(
+            "DELETE FROM callout_codes WHERE expires_at <= datetime('now') "
+            "OR (kind = ? AND faction_role_id = ?)",
+            (kind, faction_role_id),
+        )
+        await self._execute(
+            "INSERT INTO callout_codes (code, kind, faction_role_id, faction_name, created_by, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, datetime('now', ?))",
+            (code, kind, faction_role_id, faction_name, created_by, f"{int(ttl_seconds):+d} seconds"),
+        )
+
+    async def consume_code(self, code: str, kind: str) -> Optional[CalloutCode]:
+        """
+        Погасить код и вернуть его данные. Неизвестный, просроченный или чужого
+        вида код — None. Гашение атомарно: один код срабатывает один раз.
+        """
+        row = await self._one(
+            "SELECT * FROM callout_codes WHERE code = ? AND kind = ? AND expires_at > datetime('now')",
+            (code, kind),
+        )
+        if row is None:
+            return None
+        # Удаление решает гонку: код достаётся тому, чей DELETE его снял
+        cursor = await self._execute("DELETE FROM callout_codes WHERE code = ?", (code,))
+        if cursor.rowcount != 1:
+            return None
+        return CalloutCode(
+            code=row["code"], kind=row["kind"], faction_role_id=row["faction_role_id"],
+            faction_name=row["faction_name"], created_by=row["created_by"],
+        )
+
+    # ─────────────────────── Фракционные серверы ───────────────────────
+
+    async def get_guild(self, guild_id: int) -> Optional[CalloutGuild]:
+        row = await self._one("SELECT * FROM callout_guilds WHERE guild_id = ?", (guild_id,))
+        return CalloutGuild.from_row(row) if row else None
+
+    async def verify_guild(self, guild_id: int, faction_role_id: int, faction_name: str,
+                           verified_by: int) -> CalloutGuild:
+        """Привязать сервер к фракции. Повторная верификация меняет фракцию, каналы сохраняет."""
+        await self._execute(
+            """
+            INSERT INTO callout_guilds (guild_id, faction_role_id, faction_name, verified_by)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                faction_role_id = excluded.faction_role_id,
+                faction_name = excluded.faction_name,
+                verified_by = excluded.verified_by,
+                verified_at = CURRENT_TIMESTAMP
+            """,
+            (guild_id, faction_role_id, faction_name, verified_by),
+        )
+        return await self.get_guild(guild_id)
+
+    async def update_guild_channels(self, guild_id: int, **fields: Any) -> None:
+        unknown = set(fields) - GUILD_CHANNEL_FIELDS
+        if unknown:
+            raise ValueError(f"Неизвестные поля: {sorted(unknown)}")
+        if not fields:
+            return
+        assignments = ", ".join(f"{k} = ?" for k in fields)
+        await self._execute(
+            f"UPDATE callout_guilds SET {assignments} WHERE guild_id = ?",
+            (*fields.values(), guild_id),
+        )
+
+    async def list_guilds(self) -> List[CalloutGuild]:
+        rows = await self._all("SELECT * FROM callout_guilds")
+        return [CalloutGuild.from_row(r) for r in rows]
+
+    # ─────────────────────────── Беседы TG ───────────────────────────
+
+    async def link_chat(self, chat_id: int, faction_role_id: int, title: Optional[str],
+                        linked_by_tg: Optional[int]) -> None:
+        """Привязать беседу к фракции (перепривязка к другой фракции — замена)."""
+        await self._execute(
+            """
+            INSERT INTO callout_chats (chat_id, faction_role_id, title, linked_by_tg)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                faction_role_id = excluded.faction_role_id,
+                title = excluded.title,
+                linked_by_tg = excluded.linked_by_tg,
+                linked_at = CURRENT_TIMESTAMP
+            """,
+            (chat_id, faction_role_id, title, linked_by_tg),
+        )
+
+    async def unlink_chat(self, chat_id: int) -> bool:
+        cursor = await self._execute("DELETE FROM callout_chats WHERE chat_id = ?", (chat_id,))
+        return cursor.rowcount > 0
+
+    async def migrate_chat(self, old_chat_id: int, new_chat_id: int) -> None:
+        """Группа стала супергруппой: у беседы новый chat_id."""
+        await self._execute(
+            "UPDATE OR REPLACE callout_chats SET chat_id = ? WHERE chat_id = ?",
+            (new_chat_id, old_chat_id),
+        )
+
+    async def update_chat_title(self, chat_id: int, title: Optional[str]) -> None:
+        await self._execute("UPDATE callout_chats SET title = ? WHERE chat_id = ?", (title, chat_id))
+
+    async def get_chat(self, chat_id: int) -> Optional[Dict[str, Any]]:
+        row = await self._one("SELECT * FROM callout_chats WHERE chat_id = ?", (chat_id,))
+        return dict(row) if row else None
+
+    async def list_chats(self, faction_role_id: int) -> List[Dict[str, Any]]:
+        rows = await self._all(
+            "SELECT * FROM callout_chats WHERE faction_role_id = ? ORDER BY linked_at", (faction_role_id,)
+        )
+        return [dict(r) for r in rows]
+
+    async def list_targets(self) -> List[Dict[str, Any]]:
+        """
+        Фракции, которым можно отправить запрос: есть хотя бы одна беседа.
+        Имя берётся из последней верификации сервера этой фракции.
+        """
+        rows = await self._all(
+            """
+            SELECT c.faction_role_id AS faction_role_id,
+                   COUNT(*) AS chats,
+                   (SELECT g.faction_name FROM callout_guilds g
+                     WHERE g.faction_role_id = c.faction_role_id
+                     ORDER BY g.verified_at DESC LIMIT 1) AS faction_name
+            FROM callout_chats c
+            GROUP BY c.faction_role_id
+            """
+        )
+        targets = [dict(r) for r in rows if r["faction_name"]]
+        targets.sort(key=lambda t: t["faction_name"].lower())
+        return targets
+
+    # ─────────────────────────── Запросы ───────────────────────────
+
+    async def record_request(self, *, guild_id: int, user_id: int, target_role_id: int,
+                             target_name: str, requester: str, need: str, description: str,
+                             contact: str) -> int:
+        cursor = await self._execute(
+            """
+            INSERT INTO callout_requests
+                (guild_id, user_id, target_role_id, target_name, requester, need, description, contact)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (guild_id, user_id, target_role_id, target_name, requester, need, description, contact),
+        )
+        return cursor.lastrowid
+
+    async def set_delivered(self, request_id: int, delivered: int) -> None:
+        await self._execute(
+            "UPDATE callout_requests SET delivered = ? WHERE id = ?", (delivered, request_id)
+        )
+
+    async def last_request_age_seconds(self, user_id: int) -> Optional[float]:
+        """
+        Сколько секунд прошло с последнего доставленного запроса игрока (с любого
+        сервера). Недоставленный запрос кулдаун не запускает.
+        """
+        row = await self._one(
+            "SELECT (julianday('now') - julianday(MAX(created_at))) * 86400 AS age "
+            "FROM callout_requests WHERE user_id = ? AND delivered > 0",
+            (user_id,),
+        )
+        if row is None or row["age"] is None:
+            return None
+        return float(row["age"])
