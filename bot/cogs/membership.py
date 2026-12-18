@@ -66,8 +66,12 @@ def _comeback(restore_days: Optional[int] = None) -> str:
     return "Роли автоматически не вернутся — после входа подайте заявку заново."
 
 
+def _on_servers(guilds: List[discord.Guild]) -> str:
+    return "на сервере" if len(guilds) == 1 else "на серверах"
+
+
 def _dm(guilds: List[discord.Guild], invite: Optional[str], restore_days: Optional[int] = None) -> str:
-    return ("Вас нет на Discord-сервере сообщества SAES, поэтому ваши роли были сняты на сервере(ах):\n"
+    return (f"Вас нет на Discord-сервере сообщества SAES, поэтому ваши роли были сняты {_on_servers(guilds)}:\n"
             + _servers(guilds) + f"\n\n{_pitch(invite)}\n\n{_comeback(restore_days)}")
 
 
@@ -104,7 +108,7 @@ def granted_thread(invite: str = None) -> str:
 
 
 def restored_dm(guilds: List[discord.Guild]) -> str:
-    return "Вы на сервере SAES — снятые роли возвращены на сервере(ах):\n" + _servers(guilds)
+    return f"Вы на сервере SAES — снятые роли возвращены {_on_servers(guilds)}:\n" + _servers(guilds)
 
 
 # ─────────────────────────────── Чистка ───────────────────────────────

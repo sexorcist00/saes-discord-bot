@@ -133,7 +133,7 @@ async def test_leave_removes_every_manageable_role_and_explains_in_dm(repo):
     assert member.roles == [everyone, above_bot]
     assert await repo.pending(777, keep_days=30) == {FRACTION_SERVER_ID: [50, 51]}
     dm = leaver.send.await_args.args[0]
-    assert dm.startswith("Вас нет на Discord-сервере сообщества SAES, поэтому ваши роли были сняты на сервере(ах):\n")
+    assert dm.startswith("Вас нет на Discord-сервере сообщества SAES, поэтому ваши роли были сняты на сервере:\n")
     assert "**LSPD**" in dm and "в течение 30 дн." in dm
     assert "Вступите на сервер SAES (https://discord.gg/saes), чтобы получать актуальные новости" in dm
 
@@ -542,7 +542,7 @@ def test_notice_texts_match_owner_wording():
     lspd = make_guild(FRACTION_SERVER_ID, "LSPD", [])
     invite = "https://discord.gg/saes"
     assert membership.missing_dm([lspd], invite) == (
-        "Вас нет на Discord-сервере сообщества SAES, поэтому ваши роли были сняты на сервере(ах):\n"
+        "Вас нет на Discord-сервере сообщества SAES, поэтому ваши роли были сняты на сервере:\n"
         "• **LSPD**\n\n"
         "Вступите на сервер SAES (https://discord.gg/saes), чтобы получать актуальные новости об игре "
         "в разделе государственных организаций, иметь удобную возможность межфракционной коммуникации.\n\n"
@@ -553,3 +553,12 @@ def test_notice_texts_match_owner_wording():
     assert membership.granted_dm(lspd, [], invite) == membership.missing_dm([lspd], invite)
     assert "в течение 30 дн." in membership.left_server_thread(30, invite)
     assert "Вступите на сервер SAES, чтобы" in membership.missing_dm([lspd], None)
+
+
+def test_server_word_follows_count():
+    one = [make_guild(1, "LSPD", [])]
+    two = one + [make_guild(2, "LSSD", [])]
+    assert "сняты на сервере:\n" in membership.missing_dm(one)
+    assert "сняты на серверах:\n" in membership.missing_dm(two)
+    assert "возвращены на сервере:" in membership.restored_dm(one)
+    assert "возвращены на серверах:" in membership.restored_dm(two)
