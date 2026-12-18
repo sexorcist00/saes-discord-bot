@@ -133,8 +133,9 @@ async def test_leave_removes_every_manageable_role_and_explains_in_dm(repo):
     assert member.roles == [everyone, above_bot]
     assert await repo.pending(777, keep_days=30) == {FRACTION_SERVER_ID: [50, 51]}
     dm = leaver.send.await_args.args[0]
-    assert "покинули Discord-сервер сообщества **САЕС**" in dm
-    assert "**LSPD**" in dm and "30 дн." in dm and "https://discord.gg/saes" in dm
+    assert dm.startswith("Вас нет на Discord-сервере сообщества SAES, поэтому ваши роли были сняты на сервере(ах):\n")
+    assert "**LSPD**" in dm and "в течение 30 дн." in dm
+    assert "Вступите на сервер SAES (https://discord.gg/saes), чтобы получать актуальные новости" in dm
 
 
 @pytest.mark.asyncio
@@ -332,7 +333,7 @@ async def test_sweep_run_strips_notifies_and_remembers_forever(repo):
     assert (report.users_done, report.dm_ok, report.unreached) == (1, 1, [])
     assert [r.id for r in absent.roles] == [1, 70]
     dm = absent.send.await_args.args[0]
-    assert "Вас нет на Discord-сервере сообщества **САЕС**" in dm and "https://discord.gg/saes" in dm
+    assert "Вас нет на Discord-сервере сообщества SAES" in dm and "https://discord.gg/saes" in dm
     await repo._ops._execute("UPDATE saes_revoked_roles SET revoked_at = datetime('now', '-400 days')", ())
     assert await repo.pending(20, keep_days=30) == {FRACTION_SERVER_ID: [50]}   # бессрочно
 
@@ -378,7 +379,8 @@ async def test_role_granted_to_non_member_is_removed_once_and_remembered(repo):
         removed = await cog.enforce_grant(lspd, 20, {50, 70})
     assert [r.id for r in removed] == [50]                      # liaison не трогаем
     assert [r.id for r in absent.roles] == [1, 70]
-    assert "вам выдали роли: role50" in absent.send.await_args.args[0]
+    dm = absent.send.await_args.args[0]
+    assert "**LSPD**" in dm and dm.endswith("Роли вернутся автоматически сразу после входа.")
     await repo._ops._execute("UPDATE saes_revoked_roles SET revoked_at = datetime('now', '-400 days')", ())
     assert await repo.pending(20, keep_days=30) == {FRACTION_SERVER_ID: [50]}
 
@@ -534,3 +536,20 @@ async def test_forget_guild_drops_only_that_server(repo):
     await repo.save(1, 999, [6], keep_days=30, permanent=True)
     assert await repo.forget_guild(FRACTION_SERVER_ID) == 1
     assert await repo.pending(1, keep_days=30) == {999: [6]}
+
+
+def test_notice_texts_match_owner_wording():
+    lspd = make_guild(FRACTION_SERVER_ID, "LSPD", [])
+    invite = "https://discord.gg/saes"
+    assert membership.missing_dm([lspd], invite) == (
+        "Вас нет на Discord-сервере сообщества SAES, поэтому ваши роли были сняты на сервере(ах):\n"
+        "• **LSPD**\n\n"
+        "Вступите на сервер SAES (https://discord.gg/saes), чтобы получать актуальные новости об игре "
+        "в разделе государственных организаций, иметь удобную возможность межфракционной коммуникации.\n\n"
+        "Роли вернутся автоматически сразу после входа.")
+    thread = membership.missing_thread(invite)
+    assert thread.startswith("Вас нет на Discord-сервере сообщества SAES, поэтому ваши роли на этом сервере были сняты.")
+    assert thread.endswith("-# Эту ветку видите только вы и модераторы сервера.")
+    assert membership.granted_dm(lspd, [], invite) == membership.missing_dm([lspd], invite)
+    assert "в течение 30 дн." in membership.left_server_thread(30, invite)
+    assert "Вступите на сервер SAES, чтобы" in membership.missing_dm([lspd], None)

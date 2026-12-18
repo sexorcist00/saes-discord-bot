@@ -47,60 +47,64 @@ def _servers(guilds: List[discord.Guild]) -> str:
     return "\n".join(f"• **{g.name}**" for g in guilds)
 
 
-def _join(invite: Optional[str]) -> str:
-    return f"Вступите в САЕС: {invite}" if invite else "Вступите в Discord-сервер САЕС"
+THREAD_FOOTER = "\n-# Эту ветку видите только вы и модераторы сервера."
 
+
+def _pitch(invite: Optional[str]) -> str:
+    where = f"Вступите на сервер SAES ({invite})" if invite else "Вступите на сервер SAES"
+    return (where + ", чтобы получать актуальные новости об игре в разделе государственных "
+            "организаций, иметь удобную возможность межфракционной коммуникации.")
+
+
+def _comeback(restore_days: Optional[int] = None) -> str:
+    """None — роли ждут без срока (чистка, выдача в обход заявки)."""
+    if restore_days is None:
+        return "Роли вернутся автоматически сразу после входа."
+    if restore_days > 0:
+        return (f"Роли вернутся автоматически сразу после входа, если вступите в течение "
+                f"{restore_days} дн. Позже придётся подавать заявку заново.")
+    return "Роли автоматически не вернутся — после входа подайте заявку заново."
+
+
+def _dm(guilds: List[discord.Guild], invite: Optional[str], restore_days: Optional[int] = None) -> str:
+    return ("Вас нет на Discord-сервере сообщества SAES, поэтому ваши роли были сняты на сервере(ах):\n"
+            + _servers(guilds) + f"\n\n{_pitch(invite)}\n\n{_comeback(restore_days)}")
+
+
+def _thread(invite: Optional[str], restore_days: Optional[int] = None) -> str:
+    return ("Вас нет на Discord-сервере сообщества SAES, поэтому ваши роли на этом сервере были сняты."
+            f"\n\n{_pitch(invite)}\n\n{_comeback(restore_days)}" + THREAD_FOOTER)
+
+
+# Один текст на все случаи (вышел из SAES, чистка, роль выдали в обход заявки);
+# отличается только срок, в который роли вернутся сами.
 
 def left_server_dm(guilds: List[discord.Guild], restore_days: int, invite: str = None) -> str:
-    text = ("Вы покинули Discord-сервер сообщества **САЕС**. Состоять в нём обязательно, "
-            "поэтому ваши роли сняты на серверах:\n" + _servers(guilds))
-    if restore_days > 0:
-        text += (f"\n\nВернитесь на сервер САЕС в течение {restore_days} дн. — "
-                 "роли вернутся автоматически. Позже придётся подавать заявку заново.")
-    else:
-        text += "\n\nЧтобы вернуть роли — вступите обратно на сервер САЕС и подайте заявку заново."
-    if invite:
-        text += f"\n\nПриглашение на сервер САЕС: {invite}"
-    return text
+    return _dm(guilds, invite, restore_days)
 
 
 def left_server_thread(restore_days: int, invite: str = None) -> str:
-    text = ("вы покинули Discord-сервер сообщества **САЕС**, а состоять в нём обязательно, "
-            "поэтому ваши роли на этом сервере сняты.")
-    if restore_days > 0:
-        text += f" Вернитесь в течение {restore_days} дн. — роли вернутся автоматически."
-    if invite:
-        text += f"\nПриглашение: {invite}"
-    return text + "\n-# Эту ветку видите только вы и модераторы сервера."
+    return _thread(invite, restore_days)
 
 
 def missing_dm(guilds: List[discord.Guild], invite: str = None) -> str:
-    return ("Вас нет на Discord-сервере сообщества **САЕС**, а состоять в нём обязательно, "
-            "поэтому ваши роли сняты на серверах:\n" + _servers(guilds)
-            + f"\n\n{_join(invite)} — роли вернутся автоматически сразу после входа.")
+    return _dm(guilds, invite)
 
 
 def missing_thread(invite: str = None) -> str:
-    return ("вас нет на Discord-сервере сообщества **САЕС**, а состоять в нём обязательно, "
-            f"поэтому ваши роли на этом сервере сняты.\n{_join(invite)} — роли вернутся "
-            "автоматически сразу после входа.\n-# Эту ветку видите только вы и модераторы сервера.")
+    return _thread(invite)
 
 
 def granted_dm(guild: discord.Guild, roles: List[discord.Role], invite: str = None) -> str:
-    names = ", ".join(r.name for r in roles)
-    return (f"На сервере **{guild.name}** вам выдали роли: {names}. Но вас нет на Discord-сервере "
-            "сообщества **САЕС**, а состоять в нём обязательно, поэтому роли сняты.\n\n"
-            f"{_join(invite)} — роли вернутся автоматически сразу после входа.")
+    return _dm([guild], invite)
 
 
 def granted_thread(invite: str = None) -> str:
-    return ("вам выдали роли на этом сервере, но вас нет на Discord-сервере сообщества **САЕС**, "
-            f"а состоять в нём обязательно, поэтому роли сняты.\n{_join(invite)} — роли вернутся "
-            "автоматически сразу после входа.\n-# Эту ветку видите только вы и модераторы сервера.")
+    return _thread(invite)
 
 
 def restored_dm(guilds: List[discord.Guild]) -> str:
-    return ("Вы на сервере **САЕС** — снятые роли возвращены на серверах:\n" + _servers(guilds))
+    return "Вы на сервере SAES — снятые роли возвращены на сервере(ах):\n" + _servers(guilds)
 
 
 # ─────────────────────────────── Чистка ───────────────────────────────
