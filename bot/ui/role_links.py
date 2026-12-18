@@ -11,6 +11,8 @@
     серверам и кнопки: «Привязать роль» (сервер → роль сервера фракции,
     страницами и поиском → роль SAES), «Изменить» (выключить/включить,
     удалить), «Выдать сейчас» тем, у кого роль уже есть;
+  - «Серверы» — все серверы бота; «Отвязать и выйти» убирает привязки сервера
+    и выводит с него бота (bot/core/guild_unlink.py);
   - /faction saes на сервере фракции — привязки этого сервера, только просмотр.
 """
 
@@ -21,6 +23,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import discord
 
+from bot.core import guild_unlink
 from bot.ui import v2
 from bot.utils.logger import get_logger
 
@@ -198,6 +201,9 @@ class RoleLinksPanel(discord.ui.LayoutView):
         self.mapping_id: Optional[str] = None
         self.confirm_delete = False
         self.apply_for: Optional[Tuple[int, int]] = None
+        self.infos: Dict[int, "guild_unlink.GuildInfo"] = {}
+        self.server_id: Optional[int] = None
+        self.confirm_leave = False
         self.busy = False
         self.render()
 
@@ -287,7 +293,8 @@ class RoleLinksPanel(discord.ui.LayoutView):
                                 style=discord.ButtonStyle.success),
                    self._button("✏️ Изменить", self._go("manage", banner=None, apply_for=None),
                                 disabled=not has_any),
-                   self._button("🔄 Обновить", self._go("list", banner=None, apply_for=None))]
+                   self._button("🔄 Обновить", self._go("list", banner=None, apply_for=None)),
+                   self._button("🏢 Серверы", self._open_servers)]
         if self.apply_for:
             buttons.insert(1, self._button("👥 Выдать сейчас", self._apply_now,
                                            style=discord.ButtonStyle.primary))
@@ -450,7 +457,89 @@ class RoleLinksPanel(discord.ui.LayoutView):
                                     style=discord.ButtonStyle.danger),
                        self._button("◀ Назад", self._go("manage")))]
 
+    def _screen_servers(self) -> list:
+        guilds = [g for g in guild_unlink.other_guilds(self.bot) if g.id in self.infos]
+        chunk, self.page, pages = page_of(guilds, self.page)
+        blocks = ["### Серверы бота\nВыберите сервер, чтобы посмотреть привязки или отвязать его "
+                  "и вывести бота.\n-# Главный сервер SAES здесь не показан."]
+        if chunk:
+            select = discord.ui.Select(placeholder="Выберите сервер", options=[
+                discord.SelectOption(label=g.name[:100], value=str(g.id),
+                                     description=self.infos[g.id].summary()[:100])
+                for g in chunk])
+
+            async def picked(interaction: discord.Interaction):
+                self.server_id, self.confirm_leave = int(select.values[0]), False
+                self.screen, self.banner = "server", None
+                await self.refresh(interaction)
+
+            select.callback = picked
+            blocks.append(v2.row(select))
+        else:
+            blocks.append("_Кроме SAES, бот ни на одном сервере не состоит._")
+        blocks.append(v2.row(*self._nav(self.page, pages), self._button("◀ Назад", self._go("list"))))
+        return blocks
+
+    def _screen_server(self) -> list:
+        guild = self.bot.get_guild(self.server_id) if self.server_id else None
+        info = self.infos.get(self.server_id)
+        if guild is None or info is None:
+            self.screen = "servers"
+            return ["⚠️ Бота на этом сервере уже нет."] + self._screen_servers()
+        lines = [mapping_line(self.bot, m) for m in info.mappings]
+        head = (f"### {v2.esc(guild.name)}\n-# ID `{guild.id}`\n{info.summary()}"
+                + ("\n\n**Привязки ролей:**\n" + v2.bullet_list(lines) if lines else ""))
+        if self.confirm_leave:
+            gone = ["привязки ролей этого сервера" + (f" ({len(info.mappings)})" if info.mappings else ""),
+                    "привязка каллаутов" if info.callout_faction else None,
+                    "открытые заявки запросника",
+                    "записи о снятых там ролях"]
+            return [head + f"\n\n**Отвязать сервер и вывести с него бота?**\nУдалится: "
+                    + ", ".join(x for x in gone if x) + ". Роли SAES, уже выданные по привязкам, "
+                    "останутся. Настройки запросника сохранятся. Вернуть бота сможет только "
+                    "администратор этого сервера, пригласив его заново.",
+                    v2.row(self._button("🚪 Да, отвязать и выйти", self._leave,
+                                        style=discord.ButtonStyle.danger),
+                           self._button("Отмена", self._go("server", confirm_leave=False)))]
+        return [head, v2.row(self._button("🚪 Отвязать и выйти", self._go("server", confirm_leave=True),
+                                          style=discord.ButtonStyle.danger),
+                             self._button("◀ Назад", self._go("servers")))]
+
     # ─────────────────────────── Действия ───────────────────────────
+
+    async def _load_infos(self) -> None:
+        self.infos = {g.id: await guild_unlink.guild_info(self.bot, g)
+                      for g in guild_unlink.other_guilds(self.bot)}
+
+    async def _open_servers(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        await self._load_infos()
+        self.screen, self.page, self.banner, self.apply_for = "servers", 0, None, None
+        await self.refresh(interaction)
+
+    async def _leave(self, interaction: discord.Interaction) -> None:
+        guild = self.bot.get_guild(self.server_id) if self.server_id else None
+        self.confirm_leave = False
+        if guild is None:
+            self.banner, self.screen = "⚠️ Бота на этом сервере уже нет.", "servers"
+            return await self.refresh(interaction)
+        name = guild.name
+        await interaction.response.defer()
+        result = await guild_unlink.unlink_and_leave(self.bot, guild)
+        if not result.left:
+            self.banner = f"❌ {result.error}"
+            return await self.refresh(interaction)
+        details = (f"удалено привязок ролей: {result.mappings_removed}"
+                   + (", привязка каллаутов снята" if result.callouts_removed else "")
+                   + (f", закрыто заявок: {result.requests_closed}" if result.requests_closed else "")
+                   + (f", забыто записей о снятых ролях: {result.revoked_forgotten}"
+                      if result.revoked_forgotten else ""))
+        await self._audit(interaction.user, "сервер отвязан",
+                          f"**{name}** (`{guild.id}`): бот вышел с сервера; {details}")
+        self.infos.pop(guild.id, None)
+        self.banner = f"🚪 Бот вышел с **{v2.esc(name)}**: {details}."
+        self.screen, self.server_id = "servers", None
+        await self.refresh(interaction)
 
     async def _audit(self, user, action: str, description: str) -> None:
         audit = getattr(self.bot, "audit", None)

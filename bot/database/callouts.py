@@ -217,6 +217,11 @@ class CalloutsRepository:
         row = await self._one("SELECT * FROM callout_guilds WHERE guild_id = ?", (guild_id,))
         return CalloutGuild.from_row(row) if row else None
 
+    async def forget_guild(self, guild_id: int) -> bool:
+        """Отвязать сервер фракции (бот вышел с него). Беседы Telegram адресатов не трогаются."""
+        cursor = await self._execute("DELETE FROM callout_guilds WHERE guild_id = ?", (guild_id,))
+        return cursor.rowcount > 0
+
     async def verify_guild(self, guild_id: int, faction_role_id: int, faction_name: str,
                            verified_by: int) -> CalloutGuild:
         """Привязать сервер к фракции. Повторная верификация меняет фракцию, каналы сохраняет."""

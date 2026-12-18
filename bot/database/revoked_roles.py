@@ -101,6 +101,11 @@ class RevokedRolesRepository:
             "DELETE FROM saes_revoked_roles WHERE user_id = ? AND guild_id = ?", (user_id, guild_id)
         )
 
+    async def forget_guild(self, guild_id: int) -> int:
+        """Бот вышел с сервера: вернуть там роли уже нельзя — записи удаляются."""
+        cursor = await self._ops._execute("DELETE FROM saes_revoked_roles WHERE guild_id = ?", (guild_id,))
+        return getattr(cursor, "rowcount", 0) or 0
+
     async def purge_expired(self, keep_days: int) -> None:
         await self._ops._execute(
             "DELETE FROM saes_revoked_roles WHERE permanent = 0 AND revoked_at < datetime('now', ?)",
