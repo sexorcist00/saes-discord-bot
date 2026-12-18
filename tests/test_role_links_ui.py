@@ -250,3 +250,16 @@ def test_server_view_shows_only_that_server(world):
     mapper.mappings.append(RoleMapping("lssd", LSSD, 30, MAIN, 11, "x"))
     text = texts(role_links.server_view(bot, lspd))
     assert "<@&21> → `LSSD`" in text and "Deputy" not in text and "<@&30>" not in text
+
+
+def test_missing_mappings_file_is_created_empty(tmp_path):
+    from bot.config import Config
+    cfg = Config.__new__(Config)
+    cfg.mappings_path = tmp_path / "config" / "role_mappings.json"
+    cfg._role_mappings = ["stale"]
+    cfg._load_mappings()
+    import json
+    assert cfg._role_mappings == []
+    assert json.loads(cfg.mappings_path.read_text(encoding="utf-8")) == {"mappings": []}
+    cfg._load_mappings()
+    assert cfg._role_mappings == []

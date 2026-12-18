@@ -115,6 +115,7 @@ class Config:
             if not self.mappings_path.exists():
                 logger.warning(f"Файл маппингов не найден: {self.mappings_path}. Создаю пустой файл.")
                 self._create_default_mappings_file()
+                self._role_mappings = []
                 return
 
             with open(self.mappings_path, 'r', encoding='utf-8') as f:
@@ -133,26 +134,16 @@ class Config:
             raise ConfigurationError(f"Ошибка загрузки маппингов: {e}")
 
     def _create_default_mappings_file(self) -> None:
-        """Создать файл маппингов с примером"""
-        default_data = {
-            "mappings": [
-                {
-                    "id": "example_mapping",
-                    "source_server_id": "000000000000000000",
-                    "source_role_id": "111111111111111111",
-                    "target_server_id": "222222222222222222",
-                    "target_role_id": "333333333333333333",
-                    "description": "Пример маппинга роли",
-                    "enabled": False
-                }
-            ]
-        }
-
+        """
+        Создать пустой файл маппингов. Файл боевой и в git не хранится
+        (привязки меняются панелью /role_links); пример формата —
+        config/role_mappings.example.json.
+        """
         self.mappings_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.mappings_path, 'w', encoding='utf-8') as f:
-            json.dump(default_data, f, indent=2, ensure_ascii=False)
+            json.dump({"mappings": []}, f, indent=2, ensure_ascii=False)
 
-        logger.info(f"Создан файл маппингов по умолчанию: {self.mappings_path}")
+        logger.info(f"Создан пустой файл маппингов: {self.mappings_path}")
 
     def _validate(self) -> None:
         """Валидация конфигурации"""

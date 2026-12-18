@@ -33,6 +33,8 @@ desktop.ini
 # Config: локальные настройки сервера (enabled/роли/тюнинг). Шаблон — config/config.example.yaml.
 # Не трекается, чтобы pull не конфликтовал с боевыми значениями на VDS.
 config/config.yaml
+# Привязки ролей меняются панелью /role_links прямо на сервере. Пример — config/role_mappings.example.json.
+config/role_mappings.json
 
 # Distribution / packaging
 .Python
