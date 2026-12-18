@@ -1,15 +1,19 @@
 """
 UI каллаутов на Components V2.
 
+Фракции-отправители (LSPD, LSSD…) — у них свой Discord, на нём форма запроса.
+Фракции-получатели (суд, прокуратура…) — Discord нет, только беседы Telegram.
+
 Поток:
-  1. Лидер на главном сервере САЕС: /callout code → одноразовый код на свою фракцию
+  1. Лидер отправителя на главном сервере САЕС: /callout code → одноразовый код
      (фракция определяется по ролям; у администратора — выбор из всех).
-  2. На фракционном сервере: /callout verify → форма с кодом → сервер привязан к фракции.
+  2. На сервере отправителя: /callout verify → форма с кодом → сервер привязан.
   3. /callout setup → бот создаёт категорию с каналами «запросы» (только кнопка)
      и «курилка» (общение); оба видны всем участникам сервера, даже без ролей.
-  4. /callout link → код для Telegram; в беседе: /link КОД.
+  4. Лидер получателя на главном сервере: /callout link → код; в беседе Telegram:
+     /link КОД. /callout chats — список бесед и отвязка.
   5. Игрок жмёт «Подать запрос» → форма (кто я, кому, что нужно, ситуация, связь)
-     → бот рассылает запрос во все беседы фракции-адресата.
+     → бот рассылает запрос во все беседы фракции-получателя.
 """
 
 from __future__ import annotations
@@ -77,17 +81,95 @@ def ttl_minutes(client) -> int:
     return client.config.get_callout_code_ttl_minutes()
 
 
-# ═══════════════════════ 1. Код верификации (главный сервер) ═══════════════════════
+# ═══════════════════════ 1. Команды лидеров (главный сервер) ═══════════════════════
+#
+# /callout code  — лидер фракции-ОТПРАВИТЕЛЯ: код верификации её Discord-сервера.
+# /callout link  — лидер фракции-ПОЛУЧАТЕЛЯ: код привязки беседы Telegram.
+# /callout chats — лидер фракции-получателя: её беседы и отвязка.
+# Фракцию лидера бот определяет по ролям; администратор выбирает любую.
+
+KIND_SOURCE = "source"
+KIND_TARGET = "target"
 
 
-def configured_factions(client, main_guild: discord.Guild) -> List[core.FactionRole]:
+def configured_factions(client, main_guild: discord.Guild, kind: str) -> List[core.FactionRole]:
     """Фракции из конфига, чьи роли есть на главном сервере; имя — название роли."""
+    role_ids = (client.config.get_callout_source_role_ids() if kind == KIND_SOURCE
+                else client.config.get_callout_target_role_ids())
     result = []
-    for role_id in client.config.get_callout_faction_role_ids():
+    for role_id in role_ids:
         role = main_guild.get_role(role_id)
         if role is not None:
             result.append(core.FactionRole(role_id=role.id, name=role.name))
     return result
+
+
+async def leader_factions_for(interaction: discord.Interaction, kind: str) -> Optional[List[core.FactionRole]]:
+    """
+    Фракции нужного вида, от имени которых может действовать участник главного
+    сервера. Если ни одной — сам отвечает и возвращает None.
+    """
+    client = interaction.client
+    if interaction.guild is None or interaction.guild.id != client.config.get_main_server_id():
+        await reply(interaction, "❌ Команда работает только на главном сервере САЕС.")
+        return None
+    configured = configured_factions(client, interaction.guild, kind)
+    if not configured:
+        key = "source_role_ids" if kind == KIND_SOURCE else "target_role_ids"
+        await reply(interaction, f"❌ В конфиге бота не заданы фракции (callouts.{key}). "
+                                 "Сообщите администратору бота.")
+        return None
+    member = interaction.user
+    factions = core.leader_factions(
+        [r.id for r in getattr(member, "roles", [])],
+        is_admin=is_admin(member),
+        leader_role_ids=client.config.get_callout_leader_role_ids(),
+        faction_roles=configured,
+    )
+    if not factions:
+        who = ("фракций с Discord-сервером (LSPD, LSSD…)" if kind == KIND_SOURCE
+               else "фракций, принимающих запросы (суд, прокуратура…)")
+        await reply(interaction, f"❌ Команда доступна лидерам {who}: нужна роль лидера и роль фракции.")
+        return None
+    return factions
+
+
+class FactionPick(discord.ui.Select):
+    """Выбор фракции, когда у участника их несколько (обычно у администратора)."""
+
+    def __init__(self, factions: List[core.FactionRole], action):
+        self.factions = {str(f.role_id): f for f in factions[:MAX_SELECT_OPTIONS]}
+        self.action = action
+        super().__init__(
+            placeholder="Выберите фракцию",
+            options=[discord.SelectOption(label=f.name[:100], value=str(f.role_id))
+                     for f in factions[:MAX_SELECT_OPTIONS]],
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.action(interaction, self.factions[self.values[0]], edit=True)
+
+
+async def _run_for_faction(interaction: discord.Interaction, kind: str, action, title: str) -> None:
+    factions = await leader_factions_for(interaction, kind)
+    if factions is None:
+        return
+    if len(factions) == 1:
+        await action(interaction, factions[0])
+        return
+    await reply(interaction, v2.panel(
+        f"### {title}\nДля какой фракции?",
+        v2.row(FactionPick(factions, action)),
+        color=v2.COLOR_INFO,
+        timeout=300,
+    ))
+
+
+async def _show(interaction: discord.Interaction, view: discord.ui.LayoutView, edit: bool) -> None:
+    if edit:
+        await interaction.response.edit_message(view=view)
+    else:
+        await reply(interaction, view)
 
 
 async def issue_guild_code(interaction: discord.Interaction, faction: core.FactionRole,
@@ -99,8 +181,8 @@ async def issue_guild_code(interaction: discord.Interaction, faction: core.Facti
         faction_name=faction.name, created_by=interaction.user.id, ttl_seconds=minutes * 60,
     )
     logger.info(f"Код верификации для {faction.name} выдан {interaction.user} ({interaction.user.id})")
-    view = v2.panel(
-        f"### 🔑 Код для фракции {v2.esc(faction.name)}",
+    await _show(interaction, v2.panel(
+        f"### 🔑 Код верификации — {v2.esc(faction.name)}",
         f"# `{code}`",
         v2.sep(),
         v2.bullet_list([
@@ -109,56 +191,90 @@ async def issue_guild_code(interaction: discord.Interaction, faction: core.Facti
             "Никому не передавайте его: с ним любой сервер станет вашей фракцией.",
         ]),
         color=v2.COLOR_OK,
+    ), edit)
+
+
+async def issue_tg_code(interaction: discord.Interaction, faction: core.FactionRole,
+                        *, edit: bool = False) -> None:
+    client = interaction.client
+    tg = client.callout_tg
+    if tg is None:
+        await _show(interaction, v2.fail("Telegram-бот сейчас недоступен. Попробуйте позже."), edit)
+        return
+    code = core.generate_code()
+    minutes = ttl_minutes(client)
+    await repo_of(client).create_code(
+        code=code, kind=CODE_KIND_TG, faction_role_id=faction.role_id,
+        faction_name=faction.name, created_by=interaction.user.id, ttl_seconds=minutes * 60,
     )
-    if edit:
-        await interaction.response.edit_message(view=view)
-    else:
-        await reply(interaction, view)
-
-
-class FactionPick(discord.ui.Select):
-    def __init__(self, factions: List[core.FactionRole]):
-        self.factions = {str(f.role_id): f for f in factions[:MAX_SELECT_OPTIONS]}
-        super().__init__(
-            placeholder="Выберите фракцию",
-            options=[discord.SelectOption(label=f.name[:100], value=str(f.role_id))
-                     for f in factions[:MAX_SELECT_OPTIONS]],
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        await issue_guild_code(interaction, self.factions[self.values[0]], edit=True)
+    logger.info(f"Код привязки беседы для {faction.name} выдан {interaction.user} ({interaction.user.id})")
+    mention = f"@{tg.username}" if tg.username else ""
+    await _show(interaction, v2.panel(
+        f"### 🔗 Привязка беседы Telegram — {v2.esc(faction.name)}",
+        v2.bullet_list([
+            f"Добавьте {mention or 'бота каллаутов'} в беседу Telegram.",
+            f"Напишите в беседе:\n```\n/link{mention} {code}\n```",
+            f"Код одноразовый и действует {minutes} мин. Для каждой беседы нужен свой код.",
+            "В беседу будут приходить запросы к вашей фракции из Discord-серверов фракций.",
+        ]),
+        color=v2.COLOR_INFO,
+    ), edit)
 
 
 async def run_code_command(interaction: discord.Interaction) -> None:
-    client = interaction.client
-    main_id = client.config.get_main_server_id()
-    if interaction.guild is None or interaction.guild.id != main_id:
-        await reply(interaction, "❌ Код выдаётся только на главном сервере САЕС.")
-        return
-    member = interaction.user
-    configured = configured_factions(client, interaction.guild)
-    if not configured:
-        await reply(interaction, "❌ Фракции для запросов не настроены: в конфиге бота пуст "
-                                 "callouts.faction_role_ids. Сообщите администратору бота.")
-        return
-    factions = core.leader_factions(
-        [r.id for r in getattr(member, "roles", [])],
-        is_admin=is_admin(member),
-        leader_role_ids=client.config.get_callout_leader_role_ids(),
-        faction_roles=configured,
-    )
-    if not factions:
-        await reply(interaction, "❌ Код выдаётся лидерам фракций: нужна роль лидера и роль фракции.")
-        return
-    if len(factions) == 1:
-        await issue_guild_code(interaction, factions[0])
-        return
-    await reply(interaction, v2.panel(
-        "### 🔑 Код верификации\nДля какой фракции выдать код?",
-        v2.row(FactionPick(factions)),
-        color=v2.COLOR_INFO,
-        timeout=300,
-    ))
+    await _run_for_faction(interaction, KIND_SOURCE, issue_guild_code, "🔑 Код верификации")
+
+
+async def run_link_command(interaction: discord.Interaction) -> None:
+    await _run_for_faction(interaction, KIND_TARGET, issue_tg_code, "🔗 Привязка беседы")
+
+
+async def run_chats_command(interaction: discord.Interaction) -> None:
+    factions = await leader_factions_for(interaction, KIND_TARGET)
+    if factions is not None:
+        await reply(interaction, await chats_view(interaction.client, factions))
+
+
+class ChatUnlinkSelect(discord.ui.Select):
+    def __init__(self, chats: List[dict], factions: List[core.FactionRole]):
+        self.factions = factions
+        super().__init__(
+            placeholder="Отвязать беседу…",
+            options=[
+                discord.SelectOption(
+                    label=(c.get("title") or str(c["chat_id"]))[:100],
+                    description=(c.get("faction_name") or "")[:100] or None,
+                    value=str(c["chat_id"]),
+                )
+                for c in chats[:MAX_SELECT_OPTIONS]
+            ],
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        client = interaction.client
+        chat_id = int(self.values[0])
+        chat = await repo_of(client).get_chat(chat_id)
+        # Отвязать можно только беседу своей фракции
+        if chat is not None and chat["faction_role_id"] in {f.role_id for f in self.factions}:
+            await repo_of(client).unlink_chat(chat_id)
+            logger.info(f"Беседа {chat_id} ({chat.get('title')}) отвязана из Discord ({interaction.user.id})")
+        await interaction.response.edit_message(view=await chats_view(client, self.factions))
+
+
+async def chats_view(client, factions: List[core.FactionRole]) -> discord.ui.LayoutView:
+    chats = await repo_of(client).list_chats_of([f.role_id for f in factions])
+    names = ", ".join(v2.esc(f.name) for f in factions)
+    lines = [
+        f"{v2.esc(c.get('title') or 'Беседа ' + str(c['chat_id']))} — {v2.esc(c.get('faction_name') or '')}"
+        for c in chats
+    ]
+    blocks = [
+        f"### 💬 Беседы Telegram — {names}",
+        v2.bullet_list(lines, empty="Бесед нет. Привяжите командой **/callout link**."),
+    ]
+    if chats:
+        blocks.append(v2.row(ChatUnlinkSelect(chats, factions)))
+    return v2.panel(*blocks, color=v2.COLOR_SETTINGS, timeout=300)
 
 
 # ═══════════════════════ 2. Верификация фракционного сервера ═══════════════════════
@@ -189,10 +305,7 @@ class VerifyModal(discord.ui.Modal):
         logger.info(f"[{interaction.guild.id}] Сервер верифицирован как {found.faction_name} "
                     f"({interaction.user} {interaction.user.id})")
         await reply(interaction, v2.ok(
-            v2.bullet_list([
-                "**/callout setup** — создать каналы «запросы» и «курилка».",
-                "**/callout link** — привязать беседу Telegram, куда будут приходить запросы вашей фракции.",
-            ]),
+            "Дальше: **/callout setup** — бот создаст каналы «запросы» и «курилка».",
             title=f"✅ Сервер привязан к фракции {v2.esc(found.faction_name)}",
         ))
 
@@ -301,68 +414,7 @@ async def setup_channels(client, guild: discord.Guild, record: CalloutGuild) -> 
     return True, f"Готово: {requests.mention} и {lounge.mention} в категории **{v2.esc(category.name)}**."
 
 
-# ═══════════════════════ 4. Привязка бесед Telegram ═══════════════════════
-
-
-async def issue_tg_code(interaction: discord.Interaction, record: CalloutGuild) -> None:
-    client = interaction.client
-    tg = client.callout_tg
-    code = core.generate_code()
-    minutes = ttl_minutes(client)
-    await repo_of(client).create_code(
-        code=code, kind=CODE_KIND_TG, faction_role_id=record.faction_role_id,
-        faction_name=record.faction_name, created_by=interaction.user.id, ttl_seconds=minutes * 60,
-    )
-    bot_name = f"@{tg.username}" if tg is not None and tg.username else "бота каллаутов"
-    mention = f"@{tg.username}" if tg is not None and tg.username else ""
-    await reply(interaction, v2.panel(
-        f"### 🔗 Привязка беседы Telegram — {v2.esc(record.faction_name)}",
-        v2.bullet_list([
-            f"Добавьте {bot_name} в беседу Telegram.",
-            f"Напишите в беседе:\n```\n/link{mention} {code}\n```",
-            f"Код одноразовый и действует {minutes} мин. Для каждой беседы нужен свой код.",
-        ]),
-        color=v2.COLOR_INFO,
-    ))
-
-
-class ChatUnlinkSelect(discord.ui.Select):
-    def __init__(self, chats: List[dict]):
-        super().__init__(
-            placeholder="Отвязать беседу…",
-            options=[
-                discord.SelectOption(label=(c.get("title") or str(c["chat_id"]))[:100], value=str(c["chat_id"]))
-                for c in chats[:MAX_SELECT_OPTIONS]
-            ],
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        client = interaction.client
-        record = await repo_of(client).get_guild(interaction.guild.id)
-        chat_id = int(self.values[0])
-        chat = await repo_of(client).get_chat(chat_id)
-        # Отвязать можно только беседу своей фракции
-        if record is None or chat is None or chat["faction_role_id"] != record.faction_role_id:
-            await interaction.response.edit_message(view=v2.fail("Беседа уже отвязана."))
-            return
-        await repo_of(client).unlink_chat(chat_id)
-        logger.info(f"[{interaction.guild.id}] Беседа {chat_id} отвязана ({interaction.user.id})")
-        await interaction.response.edit_message(view=await chats_view(client, record))
-
-
-async def chats_view(client, record: CalloutGuild) -> discord.ui.LayoutView:
-    chats = await repo_of(client).list_chats(record.faction_role_id)
-    lines = [v2.esc(c.get("title") or f"Беседа {c['chat_id']}") for c in chats]
-    blocks = [
-        f"### 💬 Беседы Telegram — {v2.esc(record.faction_name)}",
-        v2.bullet_list(lines, empty="Бесед нет. Привяжите командой **/callout link**."),
-    ]
-    if chats:
-        blocks.append(v2.row(ChatUnlinkSelect(chats)))
-    return v2.panel(*blocks, color=v2.COLOR_SETTINGS, timeout=300)
-
-
-# ═══════════════════════ 5. Форма запроса ═══════════════════════
+# ═══════════════════════ 4. Форма запроса ═══════════════════════
 
 
 class EntryButton(discord.ui.DynamicItem[discord.ui.Button], template=r"co:open"):

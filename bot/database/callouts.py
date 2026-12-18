@@ -2,10 +2,11 @@
 Хранилище каллаутов: запросы в суд, прокуратуру и другие фракции из
 фракционных Discord в Telegram-беседы фракции-адресата.
 
-Фракция — это роль фракции на главном сервере САЕС (faction_role_id). К ней
-привязываются:
-  • фракционные Discord-серверы (после верификации кодом лидера);
-  • Telegram-беседы (по одноразовому коду из Discord этой фракции).
+Фракция — это роль фракции на главном сервере САЕС (faction_role_id).
+  • Фракции-отправители (LSPD, LSSD…): их Discord-серверы привязываются после
+    верификации кодом лидера; на них стоит форма запроса.
+  • Фракции-получатели (суд, прокуратура…): Discord у них нет, к ним привязываются
+    Telegram-беседы по коду, который лидер получает на главном сервере.
 
 Работает поверх общего подключения DatabaseOperations, как и запросник ролей.
 """
@@ -21,8 +22,8 @@ from bot.utils.logger import get_logger
 
 logger = get_logger("database.callouts")
 
-CODE_KIND_GUILD = "guild"  # код верификации фракционного сервера (выдаёт лидер на САЕС)
-CODE_KIND_TG = "tg"        # код привязки Telegram-беседы (выдаётся в Discord фракции)
+CODE_KIND_GUILD = "guild"  # код верификации сервера фракции-отправителя
+CODE_KIND_TG = "tg"        # код привязки Telegram-беседы фракции-получателя
 
 
 SCHEMA = [
@@ -58,6 +59,7 @@ SCHEMA = [
     CREATE TABLE IF NOT EXISTS callout_chats (
         chat_id INTEGER PRIMARY KEY,
         faction_role_id INTEGER NOT NULL,
+        faction_name TEXT,
         title TEXT,
         linked_by_tg INTEGER,
         linked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -84,10 +86,20 @@ SCHEMA = [
 ]
 
 
+# Колонки, добавленные после первого выката (досоздаются через ALTER TABLE)
+CHATS_ADDED_COLUMNS = {"faction_name": "TEXT"}
+
+
 async def create_schema(db: aiosqlite.Connection) -> None:
-    """Создать таблицы каллаутов (вызывается из initialize_database)."""
+    """Создать таблицы каллаутов и догнать схему (вызывается из initialize_database)."""
     for sql in SCHEMA:
         await db.execute(sql)
+    async with db.execute("PRAGMA table_info(callout_chats)") as cursor:
+        existing = {row[1] for row in await cursor.fetchall()}
+    for column, ddl in CHATS_ADDED_COLUMNS.items():
+        if column not in existing:
+            await db.execute(f"ALTER TABLE callout_chats ADD COLUMN {column} {ddl}")
+            logger.info(f"callout_chats: добавлена колонка {column}")
 
 
 @dataclass
@@ -222,20 +234,21 @@ class CalloutsRepository:
 
     # ─────────────────────────── Беседы TG ───────────────────────────
 
-    async def link_chat(self, chat_id: int, faction_role_id: int, title: Optional[str],
-                        linked_by_tg: Optional[int]) -> None:
+    async def link_chat(self, chat_id: int, faction_role_id: int, faction_name: str,
+                        title: Optional[str], linked_by_tg: Optional[int]) -> None:
         """Привязать беседу к фракции (перепривязка к другой фракции — замена)."""
         await self._execute(
             """
-            INSERT INTO callout_chats (chat_id, faction_role_id, title, linked_by_tg)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO callout_chats (chat_id, faction_role_id, faction_name, title, linked_by_tg)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(chat_id) DO UPDATE SET
                 faction_role_id = excluded.faction_role_id,
+                faction_name = excluded.faction_name,
                 title = excluded.title,
                 linked_by_tg = excluded.linked_by_tg,
                 linked_at = CURRENT_TIMESTAMP
             """,
-            (chat_id, faction_role_id, title, linked_by_tg),
+            (chat_id, faction_role_id, faction_name, title, linked_by_tg),
         )
 
     async def unlink_chat(self, chat_id: int) -> bool:
@@ -262,18 +275,30 @@ class CalloutsRepository:
         )
         return [dict(r) for r in rows]
 
+    async def list_chats_of(self, faction_role_ids: List[int]) -> List[Dict[str, Any]]:
+        """Беседы нескольких фракций (для /callout chats у лидера или администратора)."""
+        if not faction_role_ids:
+            return []
+        marks = ",".join("?" for _ in faction_role_ids)
+        rows = await self._all(
+            f"SELECT * FROM callout_chats WHERE faction_role_id IN ({marks}) "
+            "ORDER BY faction_name, linked_at",
+            tuple(faction_role_ids),
+        )
+        return [dict(r) for r in rows]
+
     async def list_targets(self) -> List[Dict[str, Any]]:
         """
         Фракции, которым можно отправить запрос: есть хотя бы одна беседа.
-        Имя берётся из последней верификации сервера этой фракции.
+        Имя — из последней привязанной беседы (название роли на момент выдачи кода).
         """
         rows = await self._all(
             """
             SELECT c.faction_role_id AS faction_role_id,
                    COUNT(*) AS chats,
-                   (SELECT g.faction_name FROM callout_guilds g
-                     WHERE g.faction_role_id = c.faction_role_id
-                     ORDER BY g.verified_at DESC LIMIT 1) AS faction_name
+                   (SELECT c2.faction_name FROM callout_chats c2
+                     WHERE c2.faction_role_id = c.faction_role_id AND c2.faction_name IS NOT NULL
+                     ORDER BY c2.linked_at DESC LIMIT 1) AS faction_name
             FROM callout_chats c
             GROUP BY c.faction_role_id
             """

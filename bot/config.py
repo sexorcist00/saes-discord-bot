@@ -283,12 +283,16 @@ class Config:
         return result
 
     def get_callout_leader_role_ids(self) -> List[int]:
-        """Роли «Лидер» на главном сервере: их обладатели получают код верификации"""
+        """Роли «Лидер» на главном сервере: их обладатели получают коды"""
         return self._id_list(self._callouts_section().get('leader_role_ids'), 'callouts.leader_role_ids')
 
-    def get_callout_faction_role_ids(self) -> List[int]:
-        """Роли фракций на главном сервере (по ним видно, лидер какой фракции)"""
-        return self._id_list(self._callouts_section().get('faction_role_ids'), 'callouts.faction_role_ids')
+    def get_callout_source_role_ids(self) -> List[int]:
+        """Роли фракций-отправителей (у них свой Discord: LSPD, LSSD…) на главном сервере"""
+        return self._id_list(self._callouts_section().get('source_role_ids'), 'callouts.source_role_ids')
+
+    def get_callout_target_role_ids(self) -> List[int]:
+        """Роли фракций-получателей (беседы Telegram: суд, прокуратура…) на главном сервере"""
+        return self._id_list(self._callouts_section().get('target_role_ids'), 'callouts.target_role_ids')
 
     def get_callout_cooldown_minutes(self) -> int:
         return max(0, int(self._callouts_section().get('cooldown_minutes', 3)))

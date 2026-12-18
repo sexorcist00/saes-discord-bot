@@ -136,20 +136,35 @@ async def test_verify_guild_and_reverify_keeps_channels(repo):
         await repo.update_guild_channels(G1, faction_role_id=1)
 
 
-async def test_targets_need_a_chat_and_a_verified_guild(repo):
-    await repo.verify_guild(G1, COURT, "Суд", verified_by=5)
-    await repo.verify_guild(G1 + 1, LSPD, "LSPD", verified_by=5)
+async def test_targets_are_factions_with_chats_no_discord_needed(repo):
     assert await repo.list_targets() == []
-    await repo.link_chat(-100, COURT, "Суд: дежурные", 7)
-    await repo.link_chat(-101, COURT, "Суд: судьи", 7)
-    await repo.link_chat(-200, 999, "Беседа без сервера", 7)  # фракция без верифицированного сервера
+    await repo.link_chat(-100, COURT, "Суд", "Суд: дежурные", 7)
+    await repo.link_chat(-101, COURT, "Суд", "Суд: судьи", 7)
+    await repo.link_chat(-200, 333, "Прокуратура", "LSDAO", 7)
     targets = await repo.list_targets()
-    assert [(t["faction_name"], t["chats"]) for t in targets] == [("Суд", 2)]
+    assert [(t["faction_name"], t["chats"]) for t in targets] == [("Прокуратура", 1), ("Суд", 2)]
+    chats = await repo.list_chats_of([COURT, 333])
+    assert {c["chat_id"] for c in chats} == {-100, -101, -200}
+    assert await repo.list_chats_of([]) == []
+
+
+async def test_schema_upgrade_adds_faction_name_to_old_chats_table(tmp_path):
+    import aiosqlite
+    from bot.database.callouts import create_schema
+    path = str(tmp_path / "old.db")
+    async with aiosqlite.connect(path) as db:
+        await db.execute("CREATE TABLE callout_chats (chat_id INTEGER PRIMARY KEY, "
+                         "faction_role_id INTEGER NOT NULL, title TEXT, linked_by_tg INTEGER, "
+                         "linked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+        await create_schema(db)
+        async with db.execute("PRAGMA table_info(callout_chats)") as cur:
+            assert "faction_name" in {row[1] for row in await cur.fetchall()}
 
 
 async def test_chat_relink_migrate_unlink(repo):
-    await repo.link_chat(-100, COURT, "A", 7)
-    await repo.link_chat(-100, LSPD, "A", 8)  # перепривязка к другой фракции
+    await repo.link_chat(-100, COURT, "Суд", "A", 7)
+    await repo.link_chat(-100, LSPD, "LSPD", "A", 8)  # перепривязка к другой фракции
+    assert (await repo.get_chat(-100))["faction_name"] == "LSPD"
     assert [c["chat_id"] for c in await repo.list_chats(LSPD)] == [-100]
     assert await repo.list_chats(COURT) == []
     await repo.migrate_chat(-100, -1009)
@@ -231,7 +246,7 @@ async def test_tg_ignores_commands_for_other_bots_and_private_link(tg, repo):
 
 
 async def test_tg_unlink_requires_chat_admin(tg, repo):
-    await repo.link_chat(-100, COURT, "Суд", 1)
+    await repo.link_chat(-100, COURT, "Суд", "Суд", 1)
     tg.client.handlers["getChatMember"] = lambda **p: {"status": "member"}
     await tg.handle_update(group_msg("/unlink"))
     assert await repo.get_chat(-100) is not None
@@ -241,8 +256,7 @@ async def test_tg_unlink_requires_chat_admin(tg, repo):
 
 
 async def test_tg_status_and_service_updates(tg, repo):
-    await repo.verify_guild(G1, COURT, "Суд", verified_by=5)
-    await repo.link_chat(-100, COURT, "Суд", 1)
+    await repo.link_chat(-100, COURT, "Суд", "Суд", 1)
     await tg.handle_update(group_msg("/status"))
     assert "привязана к фракции Суд" in tg.client.sent()[-1][1]
     # Переименование и переход в супергруппу
@@ -259,10 +273,10 @@ async def test_tg_status_and_service_updates(tg, repo):
 
 
 async def test_send_callout_handles_kicked_and_migrated_chats(tg, repo):
-    await repo.link_chat(-1, COURT, "ok", 1)
-    await repo.link_chat(-2, COURT, "kicked", 1)
-    await repo.link_chat(-3, COURT, "migrated", 1)
-    await repo.link_chat(-4, LSPD, "другая фракция", 1)
+    await repo.link_chat(-1, COURT, "Суд", "ok", 1)
+    await repo.link_chat(-2, COURT, "Суд", "kicked", 1)
+    await repo.link_chat(-3, COURT, "Суд", "migrated", 1)
+    await repo.link_chat(-4, LSPD, "LSPD", "другая фракция", 1)
 
     def send(chat_id, **p):
         if chat_id == -2:
@@ -284,11 +298,17 @@ async def test_send_callout_handles_kicked_and_migrated_chats(tg, repo):
 # ═══════════════════════════════ Discord ═══════════════════════════════
 
 
-def make_client(repo, tg=None, *, main_id=1, leader_ids=(900,), faction_ids=(LSPD, COURT)):
+LSSD = 333
+NAMES = {LSPD: "LSPD", LSSD: "LSSD", COURT: "Суд"}
+
+
+def make_client(repo, tg=None, *, main_id=1, leader_ids=(900,), source_ids=(LSPD, LSSD),
+                target_ids=(COURT,)):
     config = SimpleNamespace(
         get_main_server_id=lambda: main_id,
         get_callout_leader_role_ids=lambda: list(leader_ids),
-        get_callout_faction_role_ids=lambda: list(faction_ids),
+        get_callout_source_role_ids=lambda: list(source_ids),
+        get_callout_target_role_ids=lambda: list(target_ids),
         get_callout_cooldown_minutes=lambda: 3,
         get_callout_code_ttl_minutes=lambda: 30,
     )
@@ -324,11 +344,11 @@ def all_text(view):
 async def test_code_command_issues_code_for_leaders_faction(repo):
     client = make_client(repo)
     inter = make_interaction(client, guild_id=1, user_roles=(900, LSPD))
-    inter.guild.get_role = lambda rid: SimpleNamespace(id=rid, name={LSPD: "LSPD", COURT: "Суд"}[rid])
+    inter.guild.get_role = lambda rid: SimpleNamespace(id=rid, name=NAMES[rid])
     await ui.run_code_command(inter)
     view = inter.response.send_message.call_args.kwargs["view"]
     text = all_text(view)
-    assert "Код для фракции LSPD" in text
+    assert "Код верификации — LSPD" in text
     code = core.normalize_code(text.split("`")[1])
     found = await repo.consume_code(code, CODE_KIND_GUILD)
     assert found.faction_role_id == LSPD
@@ -343,6 +363,53 @@ async def test_code_command_refuses_non_leader_and_other_servers(repo):
     inter = make_interaction(client, guild_id=G1, user_roles=(900, LSPD))
     await ui.run_code_command(inter)
     assert "главном сервере" in inter.response.send_message.call_args.kwargs["content"]
+    # Лидер суда (получатель) не получает код верификации сервера
+    inter = make_interaction(client, guild_id=1, user_roles=(900, COURT))
+    inter.guild.get_role = lambda rid: SimpleNamespace(id=rid, name=NAMES[rid])
+    await ui.run_code_command(inter)
+    assert "лидерам фракций с Discord" in inter.response.send_message.call_args.kwargs["content"]
+
+
+async def test_link_command_for_target_leader(repo, tg):
+    client = make_client(repo, tg)
+    inter = make_interaction(client, guild_id=1, user_roles=(900, COURT))
+    inter.guild.get_role = lambda rid: SimpleNamespace(id=rid, name=NAMES[rid])
+    await ui.run_link_command(inter)
+    text = all_text(inter.response.send_message.call_args.kwargs["view"])
+    assert "Привязка беседы Telegram — Суд" in text and "/link@CalloutBot " in text
+    code = core.normalize_code(text.split("/link@CalloutBot ")[1].split()[0])
+    # Код срабатывает в Telegram и привязывает беседу к суду с его именем
+    await tg.handle_update(group_msg(f"/link@CalloutBot {code}", chat_id=-500, title="Судьи"))
+    chat = await repo.get_chat(-500)
+    assert chat["faction_role_id"] == COURT and chat["faction_name"] == "Суд"
+    # Лидер LSPD (отправитель) код привязки не получает
+    inter = make_interaction(client, guild_id=1, user_roles=(900, LSPD))
+    inter.guild.get_role = lambda rid: SimpleNamespace(id=rid, name=NAMES[rid])
+    await ui.run_link_command(inter)
+    assert "принимающих запросы" in inter.response.send_message.call_args.kwargs["content"]
+
+
+async def test_admin_picks_faction_and_chats_unlink(repo, tg):
+    client = make_client(repo, tg, target_ids=(COURT, LSSD))
+    inter = make_interaction(client, guild_id=1, admin=True)
+    inter.guild.get_role = lambda rid: SimpleNamespace(id=rid, name=NAMES[rid])
+    await ui.run_link_command(inter)
+    view = inter.response.send_message.call_args.kwargs["view"]
+    pick = next(i for i in view.walk_children() if isinstance(i, ui.FactionPick))
+    assert sorted(o.label for o in pick.options) == ["LSSD", "Суд"]
+
+    await repo.link_chat(-1, COURT, "Суд", "Судьи", 1)
+    await repo.link_chat(-2, LSPD, "LSPD", "Чужая", 1)
+    inter = make_interaction(client, guild_id=1, user_roles=(900, COURT))
+    inter.guild.get_role = lambda rid: SimpleNamespace(id=rid, name=NAMES[rid])
+    await ui.run_chats_command(inter)
+    view = inter.response.send_message.call_args.kwargs["view"]
+    assert "Судьи — Суд" in all_text(view) and "Чужая" not in all_text(view)
+    select = next(i for i in view.walk_children() if isinstance(i, ui.ChatUnlinkSelect))
+    select._values = ["-1"]
+    inter.response.edit_message = AsyncMock()
+    await select.callback(inter)
+    assert await repo.get_chat(-1) is None and await repo.get_chat(-2) is not None
 
 
 async def test_verify_modal_binds_guild(repo):
@@ -369,8 +436,7 @@ async def test_entry_button_checks(repo):
     await ui.EntryButton().callback(inter)
     assert "ни одна фракция" in inter.response.send_message.call_args.kwargs["content"]
 
-    await repo.verify_guild(G1 + 1, COURT, "Суд", 5)
-    await repo.link_chat(-100, COURT, "Суд", 1)
+    await repo.link_chat(-100, COURT, "Суд", "Суд", 1)
     inter = make_interaction(client)
     await ui.EntryButton().callback(inter)
     modal = inter.response.send_modal.call_args.args[0]
@@ -388,8 +454,7 @@ def fill_modal(modal, target):
 
 async def test_callout_modal_sends_and_starts_cooldown(repo):
     await repo.verify_guild(G1, LSPD, "LSPD", 5)
-    await repo.verify_guild(G1 + 1, COURT, "Суд", 5)
-    await repo.link_chat(-100, COURT, "Суд", 1)
+    await repo.link_chat(-100, COURT, "Суд", "Суд", 1)
     tg = SimpleNamespace(send_callout=AsyncMock(return_value=1))
     client = make_client(repo, tg)
 
@@ -412,8 +477,7 @@ async def test_callout_modal_sends_and_starts_cooldown(repo):
 
 async def test_callout_modal_reports_failed_delivery_without_cooldown(repo):
     await repo.verify_guild(G1, LSPD, "LSPD", 5)
-    await repo.verify_guild(G1 + 1, COURT, "Суд", 5)
-    await repo.link_chat(-100, COURT, "Суд", 1)
+    await repo.link_chat(-100, COURT, "Суд", "Суд", 1)
     tg = SimpleNamespace(send_callout=AsyncMock(return_value=0))
     client = make_client(repo, tg)
     modal = ui.CalloutModal(await repo.list_targets())

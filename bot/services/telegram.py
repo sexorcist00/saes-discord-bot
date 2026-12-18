@@ -5,7 +5,8 @@ Telegram-часть каллаутов: один бот во всех бесед
 long polling (getUpdates), без отдельного фреймворка.
 
 В беседе:
-  /link КОД  — привязать беседу к фракции (код выдаёт /callout link в Discord фракции);
+  /link КОД  — привязать беседу к фракции-получателю (код выдаёт лидер этой
+               фракции на главном сервере САЕС командой /callout link);
   /unlink    — отвязать (только администраторы беседы);
   /status    — к какой фракции привязана беседа.
 Бота удалили из беседы — привязка снимается сама. Группа стала супергруппой —
@@ -179,7 +180,7 @@ class CalloutTelegram:
         return (
             "Я пересылаю запросы из Discord фракций в беседы Telegram.\n\n"
             f"1. Добавьте {bot} в беседу.\n"
-            "2. В Discord вашей фракции выполните /callout link и получите код.\n"
+            "2. Лидер вашей фракции на главном Discord-сервере SAES выполняет /callout link и получает код.\n"
             f"3. В беседе напишите: /link{self._mention()} КОД"
         )
 
@@ -195,10 +196,11 @@ class CalloutTelegram:
         found = await self.repo.consume_code(code, CODE_KIND_TG)
         if found is None:
             await self._reply(chat_id, message, "Код не подошёл: он неверный, уже использован или просрочен. "
-                                                "Получите новый в Discord фракции: /callout link")
+                                                "Новый код лидер получает на главном Discord-сервере SAES: /callout link")
             return
         user_id = (message.get("from") or {}).get("id")
-        await self.repo.link_chat(chat_id, found.faction_role_id, chat.get("title"), user_id)
+        await self.repo.link_chat(chat_id, found.faction_role_id, found.faction_name,
+                                  chat.get("title"), user_id)
         logger.info(f"Беседа {chat_id} ({chat.get('title')}) привязана к фракции {found.faction_name}")
         await self._reply(chat_id, message, f"Готово: беседа привязана к фракции {found.faction_name}. "
                                             "Сюда будут приходить запросы из Discord.")
@@ -220,14 +222,8 @@ class CalloutTelegram:
         if linked is None:
             await self._reply(chat_id, message, "Беседа не привязана.\n\n" + self._howto_text())
             return
-        name = await self._faction_name(linked["faction_role_id"])
+        name = linked.get("faction_name") or str(linked["faction_role_id"])
         await self._reply(chat_id, message, f"Беседа привязана к фракции {name}.")
-
-    async def _faction_name(self, faction_role_id: int) -> str:
-        for target in await self.repo.list_targets():
-            if target["faction_role_id"] == faction_role_id:
-                return target["faction_name"]
-        return str(faction_role_id)
 
     async def _is_chat_admin(self, chat_id: int, user_id: Optional[int]) -> bool:
         if user_id is None:

@@ -1,8 +1,11 @@
 """
 Cog каллаутов: запросы в суд, прокуратуру и другие фракции → Telegram-беседы.
 
-  • на главном сервере САЕС: /callout code (код верификации для лидера);
-  • на остальных серверах: /callout verify | setup | link | chats;
+  • на главном сервере САЕС (лидеры):
+      /callout code  — код верификации сервера фракции-отправителя (LSPD, LSSD…);
+      /callout link  — код привязки беседы Telegram фракции-получателя (суд, прокуратура…);
+      /callout chats — беседы фракции-получателя и отвязка;
+  • на остальных серверах (фракции-отправители): /callout verify | setup;
   • постоянная кнопка «Подать запрос» (DynamicItem, переживает рестарт);
   • Telegram-бот (токен CALLOUT_TG_TOKEN) — запускается с повторами, если
     Telegram при старте недоступен.
@@ -39,9 +42,17 @@ class MainCalloutCommands(app_commands.Group):
     async def code_cmd(self, interaction: discord.Interaction):
         await ui.run_code_command(interaction)
 
+    @app_commands.command(name="link", description="Код привязки беседы Telegram, куда придут запросы вашей фракции")
+    async def link_cmd(self, interaction: discord.Interaction):
+        await ui.run_link_command(interaction)
+
+    @app_commands.command(name="chats", description="Беседы Telegram вашей фракции: список и отвязка")
+    async def chats_cmd(self, interaction: discord.Interaction):
+        await ui.run_chats_command(interaction)
+
 
 class FactionCalloutCommands(app_commands.Group):
-    """Команды фракционного сервера."""
+    """Команды сервера фракции-отправителя."""
 
     def __init__(self, bot):
         super().__init__(name="callout", description="Запросы между фракциями", guild_only=True)
@@ -74,23 +85,6 @@ class FactionCalloutCommands(app_commands.Group):
         await interaction.response.defer(ephemeral=True, thinking=True)
         ok, text = await ui.setup_channels(self.bot, interaction.guild, record)
         await ui.reply(interaction, v2.ok(text) if ok else v2.fail(text))
-
-    @app_commands.command(name="link", description="Код привязки беседы Telegram к вашей фракции")
-    async def link_cmd(self, interaction: discord.Interaction):
-        record = await self._guard(interaction)
-        if record is None:
-            return
-        if self.bot.callout_tg is None:
-            await ui.reply(interaction, "❌ Telegram-бот сейчас недоступен. Попробуйте позже.")
-            return
-        await ui.issue_tg_code(interaction, record)
-
-    @app_commands.command(name="chats", description="Привязанные беседы Telegram вашей фракции")
-    async def chats_cmd(self, interaction: discord.Interaction):
-        record = await self._guard(interaction)
-        if record is None:
-            return
-        await ui.reply(interaction, await ui.chats_view(self.bot, record))
 
 
 class CalloutsCog(commands.Cog):
