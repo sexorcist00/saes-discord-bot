@@ -1,142 +1,230 @@
 """
-Тесты логики членства (Фаза 2): снятие фракционных ролей при выходе с САЕС
-и проверка членства на главном сервере.
+Тесты членства на САЕС: при выходе снимаются все роли, которые бот может снять,
+игроку уходит ЛС с причиной; при возвращении в пределах срока роли возвращаются.
 """
 
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import discord
 import pytest
 
+from bot.cogs import membership
 from bot.cogs.membership import MembershipCog, is_member_of_main
-
+from bot.database.models import initialize_database
+from bot.database.operations import DatabaseOperations
+from bot.database.revoked_roles import RevokedRolesRepository
 
 MAIN_SERVER_ID = 1000
 FRACTION_SERVER_ID = 2000
+OTHER_FRACTION_ID = 3000
 
 
-def make_role(role_id: int, default: bool = False):
+@pytest.fixture
+async def repo(tmp_path):
+    path = str(tmp_path / "bot.db")
+    await initialize_database(path)
+    ops = DatabaseOperations(path)
+    await ops.connect()
+    yield RevokedRolesRepository(ops)
+    await ops.close()
+
+
+def make_role(role_id: int, *, default=False, manageable=True):
     role = MagicMock()
     role.id = role_id
+    role.name = f"role{role_id}"
     role.is_default.return_value = default
+    role.manageable = manageable and not default
     return role
 
 
-def make_bot(fraction_guilds, *, fraction_ids=None, mapped_roles=None):
-    """Собрать мок-бота с конфигом, role_mapper и db."""
-    mapped_roles = mapped_roles or set()
+def make_guild(guild_id, name, roles):
+    guild = MagicMock()
+    guild.id = guild_id
+    guild.name = name
+    by_id = {r.id: r for r in roles}
+    guild.get_role.side_effect = by_id.get
+    guild.get_member.return_value = None
+    guild.fetch_member = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "x"))
+    return guild
 
+
+def make_member(user_id, guild, roles):
+    member = MagicMock()
+    member.id = user_id
+    member.bot = False
+    member.guild = guild
+    member.roles = list(roles)
+
+    async def remove_roles(*rs, reason=None):
+        member.roles = [r for r in member.roles if r not in rs]
+
+    async def add_roles(*rs, reason=None):
+        member.roles = member.roles + list(rs)
+
+    member.remove_roles = AsyncMock(side_effect=remove_roles)
+    member.add_roles = AsyncMock(side_effect=add_roles)
+    member.send = AsyncMock()
+    guild.get_member.return_value = member
+    return member
+
+
+async def fake_manageable(guild, role_ids):
+    ok, bad = [], []
+    for rid in role_ids:
+        role = guild.get_role(rid)
+        (ok if role is not None and role.manageable else bad).append(role if role is not None and role.manageable else rid)
+    return ok, bad
+
+
+def make_cog(repo, guilds, *, restore_days=30, invite=None):
     bot = MagicMock()
     bot.config.get_main_server_id.return_value = MAIN_SERVER_ID
-    bot.config.get_fraction_server_ids.return_value = fraction_ids or []
-    bot.guilds = fraction_guilds
-    # has_mapping(guild_id, role_id) -> role_id в множестве замапленных
-    bot.role_mapper.has_mapping.side_effect = lambda gid, rid: rid in mapped_roles
+    bot.config.get_fraction_server_ids.return_value = []
+    bot.config.get_role_restore_days.return_value = restore_days
+    bot.config.get_main_invite_url.return_value = invite
+    bot.guilds = guilds
+    bot.get_guild.side_effect = {g.id: g for g in guilds}.get
     bot.db.log_sync_event = AsyncMock()
-    bot.config.get_main_invite_url.return_value = None
-    return bot
+    bot.revoked_roles = repo
+    return MembershipCog(bot)
+
+
+@pytest.fixture(autouse=True)
+def _manageable():
+    with patch.object(membership, "get_manageable_roles", side_effect=fake_manageable):
+        yield
+
+
+def main_member(user_id=777):
+    main = MagicMock()
+    main.id = MAIN_SERVER_ID
+    m = MagicMock()
+    m.id = user_id
+    m.bot = False
+    m.guild = main
+    m.send = AsyncMock()
+    return m
+
+
+# ─────────────────────────────── Выход ───────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_revoke_removes_only_mapped_manageable_roles():
-    """Снимаются только замапленные роли, которыми бот может управлять."""
-    mapped = make_role(50)       # есть маппинг -> снять
-    unmapped = make_role(51)     # нет маппинга -> не трогать
-    everyone = make_role(52, default=True)
+async def test_leave_removes_every_manageable_role_and_explains_in_dm(repo):
+    everyone, rank, dept, above_bot = (make_role(1, default=True), make_role(50),
+                                       make_role(51), make_role(52, manageable=False))
+    guild = make_guild(FRACTION_SERVER_ID, "LSPD", [everyone, rank, dept, above_bot])
+    member = make_member(777, guild, [everyone, rank, dept, above_bot])
+    cog = make_cog(repo, [guild], invite="https://discord.gg/saes")
+    leaver = main_member()
 
-    member = MagicMock()
-    member.roles = [everyone, mapped, unmapped]
-    member.remove_roles = AsyncMock()
-    member.send = AsyncMock()
+    await cog.on_member_remove(leaver)
 
-    guild = MagicMock()
-    guild.id = FRACTION_SERVER_ID
-    guild.name = "LSPD"
-    guild.get_member.return_value = member
-
-    bot = make_bot([guild], mapped_roles={50})
-    cog = MembershipCog(bot)
-
-    with patch(
-        "bot.cogs.membership.get_manageable_roles",
-        new=AsyncMock(return_value=([mapped], [])),
-    ):
-        removed = await cog.revoke_fraction_roles(user_id=777)
-
-    assert removed is True
-    member.remove_roles.assert_awaited_once()
-    # Снята именно замапленная роль
-    args, _ = member.remove_roles.call_args
-    assert mapped in args and unmapped not in args
-    bot.db.log_sync_event.assert_awaited()
+    assert member.roles == [everyone, above_bot]
+    assert await repo.pending(777, keep_days=30) == {FRACTION_SERVER_ID: [50, 51]}
+    dm = leaver.send.await_args.args[0]
+    assert "покинули Discord-сервер сообщества **САЕС**" in dm
+    assert "**LSPD**" in dm and "30 дн." in dm and "https://discord.gg/saes" in dm
 
 
 @pytest.mark.asyncio
-async def test_revoke_no_mapped_roles_does_nothing():
-    """Если у пользователя нет замапленных ролей — ничего не снимаем."""
-    member = MagicMock()
-    member.roles = [make_role(51)]  # не замаплена
-    member.remove_roles = AsyncMock()
+async def test_leave_ignores_fraction_server_and_silent_without_roles(repo):
+    guild = make_guild(FRACTION_SERVER_ID, "LSPD", [])
+    cog = make_cog(repo, [guild])
+    cog.revoke_fraction_roles = AsyncMock(return_value=[])
 
-    guild = MagicMock()
-    guild.id = FRACTION_SERVER_ID
-    guild.name = "LSPD"
-    guild.get_member.return_value = member
-
-    bot = make_bot([guild], mapped_roles=set())
-    cog = MembershipCog(bot)
-
-    removed = await cog.revoke_fraction_roles(user_id=777)
-
-    assert removed is False
-    member.remove_roles.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_on_member_remove_ignores_fraction_server():
-    """Выход с фракционного сервера не запускает снятие ролей."""
-    bot = make_bot([])
-    cog = MembershipCog(bot)
-    cog.revoke_fraction_roles = AsyncMock()
-
-    member = MagicMock()
-    member.bot = False
-    member.guild.id = FRACTION_SERVER_ID  # не главный
-
-    await cog.on_member_remove(member)
-
+    other = main_member()
+    other.guild = guild
+    await cog.on_member_remove(other)
     cog.revoke_fraction_roles.assert_not_awaited()
 
-
-@pytest.mark.asyncio
-async def test_on_member_remove_main_server_triggers_revoke_and_dm():
-    """Выход с главного сервера снимает роли и шлёт DM."""
-    bot = make_bot([])
-    cog = MembershipCog(bot)
-    cog.revoke_fraction_roles = AsyncMock(return_value=True)
-
-    member = MagicMock()
-    member.bot = False
-    member.guild.id = MAIN_SERVER_ID
-    member.id = 777
-    member.send = AsyncMock()
-
-    await cog.on_member_remove(member)
-
+    leaver = main_member()
+    await cog.on_member_remove(leaver)
     cog.revoke_fraction_roles.assert_awaited_once_with(777)
-    member.send.assert_awaited_once()
-    assert "Приглашение" not in member.send.await_args.args[0]
+    leaver.send.assert_not_awaited()  # ничего не сняли — не пишем
+
+
+# ─────────────────────────────── Возвращение ───────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_leave_dm_includes_invite_when_configured():
-    bot = make_bot([])
-    bot.config.get_main_invite_url.return_value = "https://discord.gg/saes"
-    cog = MembershipCog(bot)
-    member = MagicMock()
-    member.send = AsyncMock()
-    await cog._notify_user(member)
-    assert "https://discord.gg/saes" in member.send.await_args.args[0]
+async def test_return_to_saes_restores_roles_and_dms(repo):
+    everyone, rank, dept = make_role(1, default=True), make_role(50), make_role(51)
+    lspd = make_guild(FRACTION_SERVER_ID, "LSPD", [everyone, rank, dept])
+    member = make_member(777, lspd, [everyone, rank, dept])
+    cog = make_cog(repo, [lspd])
+    await cog.on_member_remove(main_member())
+    assert member.roles == [everyone]
+
+    returner = main_member()
+    await cog.on_member_join(returner)
+
+    assert {r.id for r in member.roles} == {1, 50, 51}
+    assert await repo.pending(777, keep_days=30) == {}
+    assert "возвращены" in returner.send.await_args.args[0] and "**LSPD**" in returner.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_restore_skips_deleted_roles_and_waits_for_absent_server(repo):
+    rank = make_role(50)
+    lspd = make_guild(FRACTION_SERVER_ID, "LSPD", [rank])           # роли 51 больше нет
+    lssd = make_guild(OTHER_FRACTION_ID, "LSSD", [make_role(60)])  # игрок ушёл и отсюда
+    member = make_member(777, lspd, [])
+    await repo.save(777, FRACTION_SERVER_ID, [50, 51], keep_days=30)
+    await repo.save(777, OTHER_FRACTION_ID, [60], keep_days=30)
+    cog = make_cog(repo, [lspd, lssd])
+
+    await cog.on_member_join(main_member())
+    assert [r.id for r in member.roles] == [50]
+    assert await repo.pending(777, keep_days=30) == {OTHER_FRACTION_ID: [60]}
+
+    # Зашёл на LSSD, уже состоя в САЕС, — роли вернулись там
+    lssd_member = make_member(777, lssd, [])
+    with patch.object(membership, "is_member_of_main", AsyncMock(return_value=True)):
+        await cog.on_member_join(lssd_member)
+    assert [r.id for r in lssd_member.roles] == [60]
+    assert await repo.pending(777, keep_days=30) == {}
+
+
+@pytest.mark.asyncio
+async def test_fraction_join_without_saes_restores_nothing(repo):
+    lssd = make_guild(OTHER_FRACTION_ID, "LSSD", [make_role(60)])
+    await repo.save(777, OTHER_FRACTION_ID, [60], keep_days=30)
+    member = make_member(777, lssd, [])
+    cog = make_cog(repo, [lssd])
+    with patch.object(membership, "is_member_of_main", AsyncMock(return_value=False)):
+        await cog.on_member_join(member)
+    assert member.roles == []
+    assert await repo.pending(777, keep_days=30) == {OTHER_FRACTION_ID: [60]}
+
+
+@pytest.mark.asyncio
+async def test_restore_window_expires(repo):
+    await repo.save(777, FRACTION_SERVER_ID, [50], keep_days=30)
+    await repo._ops._execute(
+        "UPDATE saes_revoked_roles SET revoked_at = datetime('now', '-31 days')", ()
+    )
+    assert await repo.pending(777, keep_days=30) == {}
+
+
+@pytest.mark.asyncio
+async def test_repeated_leave_merges_remembered_roles(repo):
+    await repo.save(777, FRACTION_SERVER_ID, [50], keep_days=30)
+    await repo.save(777, FRACTION_SERVER_ID, [51, 50], keep_days=30)
+    assert await repo.pending(777, keep_days=30) == {FRACTION_SERVER_ID: [50, 51]}
+
+
+@pytest.mark.asyncio
+async def test_restore_disabled_keeps_old_behaviour(repo):
+    rank = make_role(50)
+    lspd = make_guild(FRACTION_SERVER_ID, "LSPD", [rank])
+    make_member(777, lspd, [rank])
+    cog = make_cog(repo, [lspd], restore_days=0)
+    leaver = main_member()
+    await cog.on_member_remove(leaver)
+    assert await repo.pending(777, keep_days=30) == {}
+    assert "подайте заявку заново" in leaver.send.await_args.args[0]
 
 
 @pytest.mark.asyncio

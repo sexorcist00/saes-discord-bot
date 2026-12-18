@@ -256,6 +256,27 @@ class FactionRequestsCog(commands.Cog):
         if is_faction_guild(self.bot, guild):
             await self.sync_guild_commands(guild)
 
+    # ─────────────── Удалённые карточки ───────────────
+    # Без этого игрок с удалённой карточкой не может подать новую заявку:
+    # бот считает, что старая ещё на рассмотрении.
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        if payload.guild_id is not None:
+            await self.bot.faction_requests.mark_request_deleted(payload.message_id)
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
+        if payload.guild_id is not None:
+            for message_id in payload.message_ids:
+                await self.bot.faction_requests.mark_request_deleted(message_id)
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
+        closed = await self.bot.faction_requests.mark_channel_requests_deleted(channel.id)
+        if closed:
+            logger.info(f"[{channel.guild.id}] Канал {channel.id} удалён — закрыто заявок: {closed}")
+
     # ─────────────────────────── Напоминания ───────────────────────────
 
     @tasks.loop(minutes=5)

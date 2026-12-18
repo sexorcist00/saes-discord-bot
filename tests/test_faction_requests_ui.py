@@ -203,6 +203,60 @@ async def test_entry_blocks_second_pending_request(repo):
     assert "уже есть заявка" in sent_text(inter)
 
 
+def review_channel(fetch_side_effect=None):
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.fetch_message = AsyncMock(side_effect=fetch_side_effect)
+    return channel
+
+
+def http_error(cls, status):
+    return cls(MagicMock(status=status, reason="x"), "x")
+
+
+async def test_entry_frees_player_when_card_was_deleted(repo):
+    await ready(repo, cooldown_minutes=0)
+    await make_request(repo)
+    inter = make_interaction(repo)
+    inter.guild.get_channel.return_value = review_channel(http_error(discord.NotFound, 404))
+    with patch.object(ui, "is_member_of_main", AsyncMock(return_value=True)):
+        await press_entry(inter)
+    inter.response.send_modal.assert_awaited_once()
+    assert (await repo.get_request(900))["status"] == "deleted"
+
+
+async def test_entry_frees_player_when_review_channel_is_gone(repo):
+    await ready(repo, cooldown_minutes=0)
+    await make_request(repo)
+    inter = make_interaction(repo)
+    inter.guild.get_channel.return_value = None
+    with patch.object(ui, "is_member_of_main", AsyncMock(return_value=True)):
+        await press_entry(inter)
+    inter.response.send_modal.assert_awaited_once()
+    assert (await repo.get_request(900))["status"] == "deleted"
+
+
+async def test_entry_keeps_pending_when_card_cannot_be_checked(repo):
+    await ready(repo)
+    await make_request(repo)
+    inter = make_interaction(repo)
+    inter.guild.get_channel.return_value = review_channel(http_error(discord.Forbidden, 403))
+    with patch.object(ui, "is_member_of_main", AsyncMock(return_value=True)):
+        await press_entry(inter)
+    assert "уже есть заявка" in sent_text(inter)
+    assert (await repo.get_request(900))["status"] == "pending"
+
+
+async def test_reject_modal_refuses_blank_reason(repo):
+    await ready(repo)
+    await make_request(repo)
+    modal = ui.RejectModal(make_card(), await repo.get_request(900))
+    modal.reason._value = "   "
+    inter = make_interaction(repo, roles=[7])
+    await modal.on_submit(inter)
+    assert "пустой" in sent_text(inter)
+    assert (await repo.get_request(900))["status"] == "pending"
+
+
 async def test_entry_cooldown_applies_to_players_not_reviewers(repo):
     await ready(repo, cooldown_minutes=10)
     await make_request(repo)
@@ -269,6 +323,41 @@ async def test_card_renders_request_data(repo):
     ids = interactive_ids(view)
     assert ids[:4] == ["fr:act:done", "fr:act:reject", "fr:act:nick", "fr:act:settings"]
     assert ids[4] == "fr:nav:r:0"
+
+
+async def test_new_card_pings_reviewers_once(repo):
+    await ready(repo)
+    settings = await repo.get_settings(GID)
+    modal = ui.RequestModal(settings, [])
+    for field, value in ((modal.ic_nickname, "John Doe"), (modal.ooc_nickname, "jd"),
+                         (modal.requested_roles, "Officer"), (modal.forum_account, "https://f/u/1")):
+        field._value = value
+    inter = make_interaction(repo)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 10
+    channel.send = AsyncMock(return_value=MagicMock(id=950))
+    inter.guild.get_channel.return_value = channel
+    with patch.object(ui.core, "make_snapshot", return_value={"role_ids": []}):
+        await modal.on_submit(inter)
+
+    kwargs = channel.send.await_args.kwargs
+    assert "<@&7>" in texts(kwargs["view"])
+    mentions = kwargs["allowed_mentions"]
+    assert [r.id for r in mentions.roles] == [7] and not mentions.users and not mentions.everyone
+    assert (await repo.get_request(950))["status"] == "pending"
+
+    # После решения строки с пингом на карточке нет
+    await repo.finish_request(950, status="rejected", finished_by=1, reject_reason="x")
+    closed = await ui.render_card(repo, fake_guild(), await repo.get_request(950))
+    assert "<@&7>" not in texts(closed)
+
+
+async def test_ping_falls_back_to_managers(repo):
+    await repo.update_settings(GID, manager_role_ids=[8])
+    assert ui.reviewer_ping_ids(await repo.get_settings(GID)) == [8]
+    await repo.update_settings(GID, reviewer_role_ids=[7])
+    assert ui.reviewer_ping_ids(await repo.get_settings(GID)) == [7]
+    assert ui.reviewer_ping_ids(None) == []
 
 
 async def test_card_opens_nav_in_players_department(repo):

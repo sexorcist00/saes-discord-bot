@@ -152,7 +152,14 @@ async def check_can_request(interaction: discord.Interaction, *, rechecked: bool
             await interaction.response.send_message(view=view, ephemeral=True)
         return None
 
-    if await repo.has_pending_request(guild.id, interaction.user.id):
+    pending_id = await repo.has_pending_request(guild.id, interaction.user.id)
+    if pending_id and not await card_exists(guild, await repo.get_request(pending_id)):
+        # Карточку удалили (или весь канал проверки), пока бот не видел, —
+        # иначе игрок навсегда застрял бы с «заявкой на рассмотрении»
+        await repo.mark_request_deleted(pending_id)
+        logger.info(f"[{guild.id}] Карточка {pending_id} не найдена — заявка помечена deleted")
+        pending_id = None
+    if pending_id:
         await _answer(interaction, rechecked, "⏳ У вас уже есть заявка на рассмотрении. Дождитесь решения.")
         return None
 
@@ -164,6 +171,27 @@ async def check_can_request(interaction: discord.Interaction, *, rechecked: bool
             await _answer(interaction, rechecked, f"⏳ Подождите ещё {wait} мин. перед новой заявкой.")
             return None
     return settings
+
+
+async def card_exists(guild: discord.Guild, request: Optional[dict]) -> bool:
+    """
+    Есть ли ещё карточка заявки. False — только когда точно известно, что её нет
+    (удалены сообщение или канал); при сбоях и нехватке прав считаем, что есть.
+    """
+    if request is None:
+        return False
+    channel = guild.get_channel(request["channel_id"])
+    if channel is None:
+        return False
+    if not isinstance(channel, discord.TextChannel):
+        return True
+    try:
+        await channel.fetch_message(request["message_id"])
+    except discord.NotFound:
+        return False
+    except discord.HTTPException:
+        return True
+    return True
 
 
 async def _answer(interaction: discord.Interaction, rechecked: bool, text: str) -> None:
@@ -310,7 +338,12 @@ class RequestModal(discord.ui.Modal):
         }
         view = await render_card(repo, guild, request)
         try:
-            message = await channel.send(view=view, allowed_mentions=v2.NO_MENTIONS)
+            # Пингуем только роли проверяющих; правки карточки потом никого не зовут
+            ping = discord.AllowedMentions(
+                everyone=False, users=False,
+                roles=[discord.Object(id=r) for r in reviewer_ping_ids(settings)],
+            )
+            message = await channel.send(view=view, allowed_mentions=ping)
         except discord.HTTPException as e:
             logger.error(f"[{guild.id}] Не удалось отправить заявку в канал проверки: {e}")
             await interaction.followup.send(
@@ -384,9 +417,19 @@ async def _status_block(repo, guild: discord.Guild, request: dict) -> str:
         created = core.discord_ts(core.sqlite_ts(request.get("created_at")), "R")
         line = f"🟡 **На рассмотрении** · подана {created}" if request.get("created_at") \
             else "🟡 **На рассмотрении**"
+        ping = reviewer_ping_ids(await repo.get_settings(guild.id))
+        if ping:
+            line += "\n-# 🔔 " + " ".join(f"<@&{r}>" for r in ping)
     if request.get("outcome_note"):
         line += f"\n-# ⚠️ {v2.esc(v2.clip(request['outcome_note'], 500))}"
     return line
+
+
+def reviewer_ping_ids(settings: Optional[FactionSettings]) -> List[int]:
+    """Кого звать на новую заявку: проверяющих, а если их не задали — руководителей."""
+    if settings is None:
+        return []
+    return list(settings.reviewer_role_ids or settings.manager_role_ids)
 
 
 STATUS_COLOR = {
@@ -896,7 +939,11 @@ class RejectModal(discord.ui.Modal):
         ))
 
     async def on_submit(self, interaction: discord.Interaction):
-        await apply_rejection(interaction, self.card, self.request, self.reason.value.strip())
+        reason = self.reason.value.strip()
+        if not reason:
+            await reply(interaction, "❌ Причина не может быть пустой.")
+            return
+        await apply_rejection(interaction, self.card, self.request, reason)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         logger.error(f"Ошибка формы отказа: {error}", exc_info=error)
