@@ -65,6 +65,8 @@ def make_member(user_id, guild, roles):
     member.remove_roles = AsyncMock(side_effect=remove_roles)
     member.add_roles = AsyncMock(side_effect=add_roles)
     member.send = AsyncMock()
+    member.guild_permissions.administrator = False
+    member.display_name = f"user{user_id}"
     guild.get_member.return_value = member
     return member
 
@@ -77,16 +79,22 @@ async def fake_manageable(guild, role_ids):
     return ok, bad
 
 
-def make_cog(repo, guilds, *, restore_days=30, invite=None):
+def make_cog(repo, guilds, *, restore_days=30, invite=None, keep=(), main=None):
     bot = MagicMock()
+    bot.config.get_keep_role_ids.return_value = list(keep)
     bot.config.get_main_server_id.return_value = MAIN_SERVER_ID
     bot.config.get_fraction_server_ids.return_value = []
     bot.config.get_role_restore_days.return_value = restore_days
     bot.config.get_main_invite_url.return_value = invite
     bot.guilds = guilds
-    bot.get_guild.side_effect = {g.id: g for g in guilds}.get
+    lookup = {g.id: g for g in guilds}
+    if main is not None:
+        lookup[MAIN_SERVER_ID] = main
+    bot.get_guild.side_effect = lookup.get
     bot.db.log_sync_event = AsyncMock()
     bot.revoked_roles = repo
+    bot.faction_requests.get_settings = AsyncMock(return_value=None)
+    bot.callouts.get_guild = AsyncMock(return_value=None)
     return MembershipCog(bot)
 
 
@@ -225,6 +233,167 @@ async def test_restore_disabled_keeps_old_behaviour(repo):
     await cog.on_member_remove(leaver)
     assert await repo.pending(777, keep_days=30) == {}
     assert "подайте заявку заново" in leaver.send.await_args.args[0]
+
+
+# ─────────────────────────── Доставка и исключения ───────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_keep_roles_are_never_removed(repo):
+    everyone, liaison, rank = make_role(1, default=True), make_role(70), make_role(50)
+    lspd = make_guild(FRACTION_SERVER_ID, "LSSD", [everyone, liaison, rank])
+    member = make_member(777, lspd, [everyone, liaison, rank])
+    cog = make_cog(repo, [lspd], keep=[70])
+    await cog.on_member_remove(main_member())
+    assert member.roles == [everyone, liaison]
+    assert await repo.pending(777, keep_days=30) == {FRACTION_SERVER_ID: [50]}
+
+
+@pytest.mark.asyncio
+async def test_closed_dm_opens_private_thread_and_restore_deletes_it(repo):
+    rank = make_role(50)
+    lspd = make_guild(FRACTION_SERVER_ID, "LSPD", [rank])
+    member = make_member(777, lspd, [rank])
+    cog = make_cog(repo, [lspd], invite="https://discord.gg/saes")
+    leaver = main_member()
+    leaver.send = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "closed"))
+    channel = MagicMock()
+    thread = MagicMock(id=555)
+    with patch.object(membership.saes_notice, "notice_channel", AsyncMock(return_value=(channel, "#roles"))), \
+         patch.object(membership.saes_notice, "open_notice_thread", AsyncMock(return_value=thread)) as opened:
+        await cog.on_member_remove(leaver)
+    opened.assert_awaited_once()
+    assert opened.await_args.args[1] is member
+    assert "https://discord.gg/saes" in opened.await_args.args[2]
+    assert await repo.get_thread(777, FRACTION_SERVER_ID) == 555
+
+    with patch.object(membership.saes_notice, "delete_notice_thread", AsyncMock()) as deleted:
+        await cog.on_member_join(main_member())
+    deleted.assert_awaited_once_with(lspd, 555)
+    assert await repo.pending(777, keep_days=30) == {}
+
+
+# ─────────────────────────────── Чистка ───────────────────────────────
+
+
+def sweep_world(repo):
+    everyone = make_role(1, default=True)
+    rank, liaison = make_role(50), make_role(70)
+    lspd = make_guild(FRACTION_SERVER_ID, "LSPD", [everyone, rank, liaison])
+    lspd.owner_id = 1
+    lspd.chunked = True
+    in_saes = make_member(10, lspd, [everyone, rank])
+    absent = make_member(20, lspd, [everyone, rank, liaison])
+    admin = make_member(30, lspd, [everyone, rank])
+    admin.guild_permissions.administrator = True
+    only_liaison = make_member(40, lspd, [everyone, liaison])
+    bot_user = make_member(50, lspd, [everyone, rank])
+    bot_user.bot = True
+    lspd.members = [in_saes, absent, admin, only_liaison, bot_user]
+    lspd.get_member.side_effect = {m.id: m for m in lspd.members}.get
+
+    main = MagicMock()
+    main.id = MAIN_SERVER_ID
+    main.chunked = True
+    main.get_member.side_effect = lambda uid: MagicMock() if uid == 10 else None
+    cog = make_cog(repo, [lspd], keep=[70], main=main, invite="https://discord.gg/saes")
+    return cog, lspd, absent
+
+
+@pytest.mark.asyncio
+async def test_sweep_plan_targets_only_absent_non_admins(repo):
+    cog, lspd, absent = sweep_world(repo)
+    plan = await cog.plan_sweep()
+    gp = plan.guilds[0]
+    assert [m.id for m, _ in gp.targets] == [20]
+    assert [r.id for r in gp.targets[0][1]] == [50]   # liaison остаётся
+    assert gp.skipped_admins == 1
+    assert "20,user20" not in plan.csv() and plan.csv().startswith("user_id,")
+
+
+@pytest.mark.asyncio
+async def test_sweep_plan_refuses_without_member_list(repo):
+    cog, _, _ = sweep_world(repo)
+    main = cog.bot.get_guild(MAIN_SERVER_ID)
+    main.chunked = False
+    main.chunk = AsyncMock()
+    with pytest.raises(membership.SweepError):
+        await cog.plan_sweep()
+
+
+@pytest.mark.asyncio
+async def test_sweep_run_strips_notifies_and_remembers_forever(repo):
+    cog, lspd, absent = sweep_world(repo)
+    plan = await cog.plan_sweep()
+    with patch.object(membership, "is_member_of_main", AsyncMock(return_value=False)), \
+         patch.object(membership, "SWEEP_DELAY_SECONDS", 0):
+        report = await cog.run_sweep(plan)
+    assert (report.users_done, report.dm_ok, report.unreached) == (1, 1, [])
+    assert [r.id for r in absent.roles] == [1, 70]
+    dm = absent.send.await_args.args[0]
+    assert "Вас нет на Discord-сервере сообщества **САЕС**" in dm and "https://discord.gg/saes" in dm
+    await repo._ops._execute("UPDATE saes_revoked_roles SET revoked_at = datetime('now', '-400 days')", ())
+    assert await repo.pending(20, keep_days=30) == {FRACTION_SERVER_ID: [50]}   # бессрочно
+
+
+@pytest.mark.asyncio
+async def test_sweep_skips_who_joined_meanwhile_and_reports_unreached(repo):
+    cog, lspd, absent = sweep_world(repo)
+    plan = await cog.plan_sweep()
+    with patch.object(membership, "is_member_of_main", AsyncMock(return_value=True)), \
+         patch.object(membership, "SWEEP_DELAY_SECONDS", 0):
+        report = await cog.run_sweep(plan)
+    assert report.joined_meanwhile == 1 and report.users_done == 0
+    assert [r.id for r in absent.roles] == [1, 50, 70]
+
+    absent.send = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "closed"))
+    with patch.object(membership, "is_member_of_main", AsyncMock(return_value=False)), \
+         patch.object(membership, "SWEEP_DELAY_SECONDS", 0), \
+         patch.object(membership.saes_notice, "notice_channel", AsyncMock(return_value=(None, "нет"))):
+        report = await cog.run_sweep(plan)
+    assert report.dm_ok == 0 and len(report.unreached) == 1 and "LSPD" in report.unreached[0]
+
+
+# ─────────────────────────── Канал для веток ───────────────────────────
+
+
+def text_channel(name, *, everyone_view=True, bot_threads=True):
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.name = name
+
+    def perms(target):
+        p = MagicMock()
+        if getattr(target, "is_default_role", False):
+            p.view_channel = everyone_view
+        else:
+            p.view_channel = True
+            p.create_private_threads = bot_threads
+            p.send_messages_in_threads = bot_threads
+        return p
+
+    channel.permissions_for.side_effect = perms
+    return channel
+
+
+@pytest.mark.asyncio
+async def test_notice_channel_prefers_visible_button_channel():
+    from bot.core import saes_notice
+    guild = MagicMock()
+    guild.default_role = MagicMock(is_default_role=True)
+    guild.me = MagicMock(is_default_role=False)
+    hidden = text_channel("заявки", everyone_view=False)
+    system = text_channel("general")
+    guild.get_channel.side_effect = {11: hidden}.get
+    guild.system_channel = system
+    bot = MagicMock()
+    bot.faction_requests.get_settings = AsyncMock(return_value=MagicMock(button_channel_id=11))
+    bot.callouts.get_guild = AsyncMock(return_value=None)
+    channel, note = await saes_notice.notice_channel(bot, guild)
+    assert channel is system and note == "#general"
+
+    guild.system_channel = text_channel("general", bot_threads=False)
+    channel, note = await saes_notice.notice_channel(bot, guild)
+    assert channel is None and "не виден" in note and "приватные ветки" in note
 
 
 @pytest.mark.asyncio

@@ -1,27 +1,49 @@
 """
-Cog членства на сервере САЕС:
+Cog членства на сервере САЕС. Состоять в Discord САЕС обязательно:
+
   - выход игрока с главного сервера САЕС → на всех фракционных серверах снимаются
-    все роли, которые бот может снять; снятое запоминается, игроку уходит ЛС
-    с причиной;
-  - возвращение на САЕС в пределах bot.role_restore_days → роли возвращаются
-    сами (и при входе на фракционный сервер, если игрок уходил и оттуда);
+    все роли, которые бот может снять; снятое запоминается на
+    bot.role_restore_days (30 дней);
+  - /saes_sweep (главный сервер, администраторы) — массовая чистка: роли снимаются
+    у всех, кого нет в САЕС; запись бессрочная. Сначала предпросмотр, потом
+    подтверждение;
+  - уведомление — в ЛС, а если ЛС закрыты, в приватной ветке на фракционном
+    сервере (bot/core/saes_notice.py);
+  - вход на САЕС (или на фракционный сервер, уже состоя в САЕС) → роли
+    возвращаются, ветка с уведомлением удаляется;
   - хелпер проверки членства (gate перед подачей заявки на роли).
 """
 
-from typing import List, Tuple
+import asyncio
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
+from bot.core import saes_notice
 from bot.core.permissions import get_manageable_roles
 from bot.database.revoked_roles import RevokedRolesRepository
 from bot.utils.logger import get_logger
 
 logger = get_logger("cogs.membership")
 
+SWEEP_DELAY_SECONDS = 1.2  # пауза между игроками: не выглядеть спамером для Discord
+SWEEP_PROGRESS_EVERY = 10
+
+Removed = List[Tuple[discord.Guild, List[discord.Role]]]
+
+
+# ─────────────────────────────── Тексты ───────────────────────────────
+
 
 def _servers(guilds: List[discord.Guild]) -> str:
     return "\n".join(f"• **{g.name}**" for g in guilds)
+
+
+def _join(invite: Optional[str]) -> str:
+    return f"Вступите в САЕС: {invite}" if invite else "Вступите в Discord-сервер САЕС"
 
 
 def left_server_dm(guilds: List[discord.Guild], restore_days: int, invite: str = None) -> str:
@@ -37,9 +59,84 @@ def left_server_dm(guilds: List[discord.Guild], restore_days: int, invite: str =
     return text
 
 
+def left_server_thread(restore_days: int, invite: str = None) -> str:
+    text = ("вы покинули Discord-сервер сообщества **САЕС**, а состоять в нём обязательно, "
+            "поэтому ваши роли на этом сервере сняты.")
+    if restore_days > 0:
+        text += f" Вернитесь в течение {restore_days} дн. — роли вернутся автоматически."
+    if invite:
+        text += f"\nПриглашение: {invite}"
+    return text + "\n-# Эту ветку видите только вы и модераторы сервера."
+
+
+def missing_dm(guilds: List[discord.Guild], invite: str = None) -> str:
+    return ("Вас нет на Discord-сервере сообщества **САЕС**, а состоять в нём обязательно, "
+            "поэтому ваши роли сняты на серверах:\n" + _servers(guilds)
+            + f"\n\n{_join(invite)} — роли вернутся автоматически сразу после входа.")
+
+
+def missing_thread(invite: str = None) -> str:
+    return ("вас нет на Discord-сервере сообщества **САЕС**, а состоять в нём обязательно, "
+            f"поэтому ваши роли на этом сервере сняты.\n{_join(invite)} — роли вернутся "
+            "автоматически сразу после входа.\n-# Эту ветку видите только вы и модераторы сервера.")
+
+
 def restored_dm(guilds: List[discord.Guild]) -> str:
-    return ("С возвращением в **САЕС**! Роли, снятые после вашего выхода, возвращены "
-            "на серверах:\n" + _servers(guilds))
+    return ("Вы на сервере **САЕС** — снятые роли возвращены на серверах:\n" + _servers(guilds))
+
+
+# ─────────────────────────────── Чистка ───────────────────────────────
+
+
+class SweepError(Exception):
+    pass
+
+
+@dataclass
+class SweepGuildPlan:
+    guild: discord.Guild
+    targets: List[Tuple[discord.Member, List[discord.Role]]] = field(default_factory=list)
+    skipped_admins: int = 0
+    channel: Optional[discord.TextChannel] = None
+    channel_note: str = ""
+
+    @property
+    def roles_count(self) -> int:
+        return sum(len(roles) for _, roles in self.targets)
+
+
+@dataclass
+class SweepPlan:
+    guilds: List[SweepGuildPlan]
+
+    @property
+    def users(self) -> Dict[int, List[Tuple[discord.Guild, discord.Member]]]:
+        result: Dict[int, List[Tuple[discord.Guild, discord.Member]]] = {}
+        for gp in self.guilds:
+            for member, _ in gp.targets:
+                result.setdefault(member.id, []).append((gp.guild, member))
+        return result
+
+    def csv(self) -> str:
+        lines = ["user_id,username,server,roles"]
+        for gp in self.guilds:
+            for member, roles in gp.targets:
+                names = "; ".join(r.name.replace(",", " ") for r in roles)
+                lines.append(f"{member.id},{str(member).replace(',', ' ')},"
+                             f"{gp.guild.name.replace(',', ' ')},{names}")
+        return "\n".join(lines)
+
+
+@dataclass
+class SweepReport:
+    users_total: int = 0
+    users_done: int = 0
+    joined_meanwhile: int = 0
+    roles_removed: int = 0
+    dm_ok: int = 0
+    thread_ok: int = 0
+    unreached: List[str] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
 
 
 async def is_member_of_main(bot: discord.Client, user_id: int) -> bool:
@@ -75,10 +172,11 @@ async def is_member_of_main(bot: discord.Client, user_id: int) -> bool:
 
 
 class MembershipCog(commands.Cog):
-    """Снятие ролей при выходе с САЕС и их возврат при возвращении."""
+    """Обязательное членство в САЕС: снятие ролей, уведомление, возврат."""
 
     def __init__(self, bot):
         self.bot = bot
+        self.sweep_running = False
 
     async def cog_load(self):
         if getattr(self.bot, "revoked_roles", None) is None:
@@ -93,11 +191,12 @@ class MembershipCog(commands.Cog):
     def restore_days(self) -> int:
         return self.bot.config.get_role_restore_days()
 
+    @property
+    def invite(self) -> Optional[str]:
+        return self.bot.config.get_main_invite_url()
+
     def _get_fraction_guilds(self) -> List[discord.Guild]:
-        """
-        Фракционные серверы: явный fraction_server_ids из конфига
-        или все сервера бота, кроме главного.
-        """
+        """Фракционные серверы: fraction_server_ids из конфига или все, кроме главного."""
         main_server_id = self.bot.config.get_main_server_id()
         configured = set(self.bot.config.get_fraction_server_ids())
         if configured:
@@ -120,6 +219,52 @@ class MembershipCog(commands.Cog):
             logger.warning(f"Не удалось получить участника {user_id} на {guild.name}: {e}")
             return None
 
+    async def _removable(self, guild: discord.Guild, member: discord.Member) -> List[discord.Role]:
+        keep = set(self.bot.config.get_keep_role_ids())
+        role_ids = [r.id for r in member.roles if not r.is_default() and r.id not in keep]
+        if not role_ids:
+            return []
+        manageable, _ = await get_manageable_roles(guild, role_ids)
+        return manageable
+
+    async def _strip(self, guild: discord.Guild, member: discord.Member, *, reason: str,
+                     permanent: bool) -> List[discord.Role]:
+        """Снять у участника всё, что бот может снять, и запомнить. Возвращает снятое."""
+        roles = await self._removable(guild, member)
+        if not roles:
+            return []
+        try:
+            await member.remove_roles(*roles, reason=reason)
+        except discord.HTTPException as e:
+            logger.error(f"Не удалось снять роли у {member.id} на {guild.name}: {e}")
+            return []
+        logger.info(f"Сняты {len(roles)} ролей у {member.id} на сервере {guild.name}")
+        if permanent or self.restore_days > 0:
+            await self.repo.save(member.id, guild.id, [r.id for r in roles],
+                                 keep_days=self.restore_days, permanent=permanent)
+        for role in roles:
+            await self._log(member.id, guild.id, role.id, "role_removed")
+        return roles
+
+    async def notify(self, user: discord.abc.User, removed: Removed, dm_text: str,
+                     thread_text: str) -> saes_notice.NoticeResult:
+        """ЛС; если ЛС закрыты — приватная ветка на каждом сервере, где сняли роли."""
+        result = saes_notice.NoticeResult(dm=await saes_notice.send_dm(user, dm_text))
+        if result.dm:
+            return result
+        for guild, _ in removed:
+            member = guild.get_member(user.id)
+            channel, _ = await saes_notice.notice_channel(self.bot, guild)
+            thread = None
+            if member is not None and channel is not None:
+                thread = await saes_notice.open_notice_thread(channel, member, thread_text)
+            if thread is None:
+                result.failed_guilds.append(guild)
+                continue
+            result.threads.append(thread)
+            await self.repo.set_thread(user.id, guild.id, thread.id)
+        return result
+
     # ─────────────────────────── Выход с САЕС ───────────────────────────
 
     @commands.Cog.listener()
@@ -130,55 +275,120 @@ class MembershipCog(commands.Cog):
         logger.info(f"{member} ({member.id}) покинул сервер САЕС — снимаю роли на фракционных серверах")
         removed = await self.revoke_fraction_roles(member.id)
         if removed:
-            await self._dm(member, left_server_dm(
-                [g for g, _ in removed], self.restore_days, self.bot.config.get_main_invite_url()
-            ))
+            result = await self.notify(
+                member, removed,
+                left_server_dm([g for g, _ in removed], self.restore_days, self.invite),
+                left_server_thread(self.restore_days, self.invite),
+            )
+            if not result.delivered:
+                logger.warning(f"{member.id}: уведомление о снятии ролей не доставлено "
+                               f"на {[g.name for g in result.failed_guilds]}")
 
-    async def revoke_fraction_roles(self, user_id: int) -> List[Tuple[discord.Guild, List[discord.Role]]]:
-        """
-        Снять у игрока на фракционных серверах все роли, которые бот может снять,
-        и запомнить их для возврата. Возвращает [(сервер, снятые роли)].
-        """
+    async def revoke_fraction_roles(self, user_id: int) -> Removed:
+        """Снять у игрока роли на всех фракционных серверах. Возвращает [(сервер, роли)]."""
         removed = []
         for guild in self._get_fraction_guilds():
             member = await self._member(guild, user_id)
             if member is None:
                 continue
-            role_ids = [r.id for r in member.roles if not r.is_default()]
-            if not role_ids:
-                continue
-            manageable, unmanageable = await get_manageable_roles(guild, role_ids)
-            if unmanageable:
-                logger.info(f"На {guild.name} остаются {len(unmanageable)} ролей выше бота/managed: {unmanageable}")
-            if not manageable:
-                continue
-            try:
-                await member.remove_roles(*manageable, reason="Игрок покинул Discord-сервер САЕС")
-            except discord.Forbidden:
-                logger.error(f"Нет прав снять роли у {user_id} на сервере {guild.name}")
-                continue
-            except discord.HTTPException as e:
-                logger.error(f"Ошибка снятия ролей у {user_id} на {guild.name}: {e}")
-                continue
-            removed.append((guild, manageable))
-            logger.info(f"Сняты {len(manageable)} ролей у {user_id} на сервере {guild.name}")
-            if self.restore_days > 0:
-                await self.repo.save(user_id, guild.id, [r.id for r in manageable],
-                                     keep_days=self.restore_days)
-            for role in manageable:
-                await self._log(user_id, guild.id, role.id, "role_removed")
+            roles = await self._strip(guild, member, reason="Игрок покинул Discord-сервер САЕС",
+                                      permanent=False)
+            if roles:
+                removed.append((guild, roles))
         return removed
+
+    # ─────────────────────────── Массовая чистка ───────────────────────────
+
+    async def plan_sweep(self, guild_ids: Optional[List[int]] = None) -> SweepPlan:
+        """Кого и где снимет чистка. Ничего не меняет."""
+        main = self.bot.get_guild(self.bot.config.get_main_server_id())
+        if main is None:
+            raise SweepError("Главный сервер САЕС недоступен боту.")
+        if not main.chunked:
+            await main.chunk(cache=True)
+        if not main.chunked:
+            raise SweepError("Не удалось загрузить список участников САЕС — чистка опасна, отменено.")
+
+        plans = []
+        for guild in self._get_fraction_guilds():
+            if guild_ids is not None and guild.id not in guild_ids:
+                continue
+            if not guild.chunked:
+                await guild.chunk(cache=True)
+            gp = SweepGuildPlan(guild=guild)
+            gp.channel, gp.channel_note = await saes_notice.notice_channel(self.bot, guild)
+            for member in guild.members:
+                if member.bot or main.get_member(member.id) is not None:
+                    continue
+                roles = await self._removable(guild, member)
+                if not roles:
+                    continue
+                if member.id == guild.owner_id or member.guild_permissions.administrator:
+                    gp.skipped_admins += 1
+                    continue
+                gp.targets.append((member, roles))
+            plans.append(gp)
+        return SweepPlan(guilds=plans)
+
+    async def run_sweep(self, plan: SweepPlan,
+                        progress: Optional[Callable[[SweepReport], Awaitable[None]]] = None) -> SweepReport:
+        """Снять роли по плану, уведомить каждого. Перед снятием членство перепроверяется."""
+        users = plan.users
+        report = SweepReport(users_total=len(users))
+        for index, (user_id, places) in enumerate(users.items(), 1):
+            try:
+                if await is_member_of_main(self.bot, user_id):
+                    report.joined_meanwhile += 1
+                    continue
+                removed: Removed = []
+                for guild, _ in places:
+                    member = guild.get_member(user_id)
+                    if member is None or member.guild_permissions.administrator:
+                        continue
+                    roles = await self._strip(guild, member, permanent=True,
+                                              reason="Игрока нет в Discord-сервере САЕС (чистка)")
+                    if roles:
+                        removed.append((guild, roles))
+                if not removed:
+                    continue
+                report.users_done += 1
+                report.roles_removed += sum(len(r) for _, r in removed)
+                user = places[0][1]
+                result = await self.notify(user, removed, missing_dm([g for g, _ in removed], self.invite),
+                                           missing_thread(self.invite))
+                if result.dm:
+                    report.dm_ok += 1
+                elif result.threads and not result.failed_guilds:
+                    report.thread_ok += 1
+                else:
+                    where = ", ".join(g.name for g in result.failed_guilds)
+                    report.unreached.append(f"{user_id} {user} — не дошло на: {where}")
+            except Exception as e:  # noqa: BLE001 — один игрок не должен остановить чистку
+                logger.error(f"Чистка: ошибка на {user_id}: {e}", exc_info=True)
+                report.errors.append(f"{user_id}: {e}")
+            if progress and index % SWEEP_PROGRESS_EVERY == 0:
+                await progress(report)
+            await asyncio.sleep(SWEEP_DELAY_SECONDS)
+        return report
+
+    @app_commands.command(name="saes_sweep",
+                          description="Снять роли на фракционных серверах у всех, кого нет в САЕС")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    async def saes_sweep(self, interaction: discord.Interaction):
+        from bot.ui.saes_sweep import open_sweep_preview
+        await open_sweep_preview(self, interaction)
 
     # ─────────────────────────── Возвращение ───────────────────────────
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
         """
-        Вернулся на САЕС — возвращаем роли на всех фракционных серверах.
+        Зашёл на САЕС — возвращаем роли на всех фракционных серверах.
         Зашёл на фракционный сервер (уходил и оттуда) — возвращаем там,
-        если он уже снова на САЕС.
+        если он уже на САЕС.
         """
-        if member.bot or self.restore_days <= 0:
+        if member.bot:
             return
         if member.guild.id == self.bot.config.get_main_server_id():
             restored = await self.restore_roles(member.id)
@@ -187,7 +397,7 @@ class MembershipCog(commands.Cog):
         else:
             return
         if restored:
-            await self._dm(member, restored_dm(restored))
+            await saes_notice.send_dm(member, restored_dm(restored))
 
     async def restore_roles(self, user_id: int, only_guild: discord.Guild = None) -> List[discord.Guild]:
         """Вернуть запомненные роли. Возвращает серверы, где что-то вернули."""
@@ -210,7 +420,7 @@ class MembershipCog(commands.Cog):
                 logger.info(f"На {guild.name} не вернуть {len(unmanageable)} ролей (удалены/выше бота): {unmanageable}")
             if manageable:
                 try:
-                    await member.add_roles(*manageable, reason="Игрок вернулся на Discord-сервер САЕС")
+                    await member.add_roles(*manageable, reason="Игрок на Discord-сервере САЕС")
                 except discord.HTTPException as e:
                     logger.error(f"Не удалось вернуть роли {user_id} на {guild.name}: {e}")
                     continue  # запись остаётся — попробуем при следующем входе
@@ -218,6 +428,7 @@ class MembershipCog(commands.Cog):
                 logger.info(f"Возвращены {len(manageable)} ролей {user_id} на сервере {guild.name}")
                 for role in manageable:
                     await self._log(user_id, guild.id, role.id, "role_added")
+            await saes_notice.delete_notice_thread(guild, await self.repo.get_thread(user_id, guild_id))
             await self.repo.forget(user_id, guild_id)
         return restored
 
@@ -231,15 +442,6 @@ class MembershipCog(commands.Cog):
             )
         except Exception as e:  # noqa: BLE001 — журнал не должен ломать снятие/возврат
             logger.error(f"Ошибка логирования {action}: {e}", exc_info=True)
-
-    @staticmethod
-    async def _dm(user: discord.abc.User, text: str):
-        try:
-            await user.send(text[:2000])
-        except discord.Forbidden:
-            logger.info(f"Не удалось отправить ЛС {user.id} (закрыты)")
-        except discord.HTTPException as e:
-            logger.warning(f"Ошибка отправки ЛС {user.id}: {e}")
 
 
 async def setup(bot):

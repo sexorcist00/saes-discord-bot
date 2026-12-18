@@ -207,6 +207,10 @@ class Config:
         """Сколько дней помнить роли, снятые при выходе с САЕС, чтобы вернуть их."""
         return max(0, int(self._config['bot'].get('role_restore_days', 30)))
 
+    def get_keep_role_ids(self) -> List[int]:
+        """Роли, которые бот не снимает, даже если игрока нет в САЕС (Liaison, Retired…)."""
+        return [int(r) for r in (self._config['bot'].get('keep_role_ids') or [])]
+
     def get_command_prefix(self) -> str:
         """Получить префикс команд"""
         return self._config['bot'].get('command_prefix', '!')
