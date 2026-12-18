@@ -263,3 +263,76 @@ def test_missing_mappings_file_is_created_empty(tmp_path):
     assert json.loads(cfg.mappings_path.read_text(encoding="utf-8")) == {"mappings": []}
     cfg._load_mappings()
     assert cfg._role_mappings == []
+
+
+# ─────────────────────────── Серверы: отвязать и выйти ───────────────────────────
+
+
+def server_world(world):
+    cog, bot, main, lspd, mapper = world
+    lssd = bot.get_guild(LSSD)
+    for g, n in ((main, 500), (lspd, 375), (lssd, 40)):
+        g.member_count = n
+        g.leave = AsyncMock()
+    bot.guilds = [main, lspd, lssd]
+    bot.faction_requests.get_settings = AsyncMock(side_effect=lambda gid: MagicMock(enabled=1) if gid == LSPD else None)
+    bot.faction_requests.mark_guild_requests_deleted = AsyncMock(return_value=2)
+    bot.callouts.get_guild = AsyncMock(side_effect=lambda gid: MagicMock(faction_name="LSPD") if gid == LSPD else None)
+    bot.callouts.forget_guild = AsyncMock(return_value=True)
+    bot.revoked_roles.forget_guild = AsyncMock(return_value=3)
+    return cog, bot, main, lspd, lssd, mapper
+
+
+@pytest.mark.asyncio
+async def test_servers_list_shows_what_is_linked(world):
+    cog, bot, main, lspd, lssd, mapper = server_world(world)
+    panel = RoleLinksPanel(cog, owner_id=5)
+    inter = interaction()
+    inter.response.is_done.return_value = True
+    await button(panel, "Серверы").callback(inter)
+    options = {o.label: o.description for o in select(panel).options}
+    assert "SAES" not in options
+    assert options["LSPD"] == "375 чел. · привязок ролей: 1 · запросник · каллауты (LSPD)"
+    assert options["LSSD"] == "40 чел. · ничего не привязано"
+    panel.to_components()
+
+
+@pytest.mark.asyncio
+async def test_unlink_and_leave_from_panel(world):
+    cog, bot, main, lspd, lssd, mapper = server_world(world)
+    panel = RoleLinksPanel(cog, owner_id=5)
+    done = interaction()
+    done.response.is_done.return_value = True
+    await button(panel, "Серверы").callback(done)
+    await choose(panel, str(LSPD))
+    await button(panel, "Отвязать и выйти").callback(interaction())
+    assert "Отвязать сервер и вывести с него бота?" in texts(panel)
+    lspd.leave.assert_not_awaited()                                  # без подтверждения не выходит
+    await button(panel, "Да, отвязать и выйти").callback(done)
+    lspd.leave.assert_awaited_once()
+    assert mapper.mappings == []
+    bot.callouts.forget_guild.assert_awaited_once_with(LSPD)
+    bot.faction_requests.mark_guild_requests_deleted.assert_awaited_once_with(LSPD)
+    bot.revoked_roles.forget_guild.assert_awaited_once_with(LSPD)
+    assert "Бот вышел с **LSPD**" in texts(panel) and panel.screen == "servers"
+    assert [o.label for o in select(panel).options] == ["LSSD"]
+
+
+@pytest.mark.asyncio
+async def test_leave_refused_by_discord_changes_nothing(world):
+    from bot.core import guild_unlink
+    cog, bot, main, lspd, lssd, mapper = server_world(world)
+    lspd.leave = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "boom"))
+    result = await guild_unlink.unlink_and_leave(bot, lspd)
+    assert not result.left and "не дал выйти" in result.error
+    assert len(mapper.mappings) == 1
+    bot.callouts.forget_guild.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_never_leaves_main_server(world):
+    from bot.core import guild_unlink
+    cog, bot, main, lspd, lssd, mapper = server_world(world)
+    result = await guild_unlink.unlink_and_leave(bot, main)
+    assert not result.left
+    main.leave.assert_not_awaited()

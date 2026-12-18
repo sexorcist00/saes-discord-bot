@@ -526,3 +526,11 @@ async def test_is_member_of_main_not_found():
     bot.get_guild.return_value = main_guild
 
     assert await is_member_of_main(bot, 777) is False
+
+
+@pytest.mark.asyncio
+async def test_forget_guild_drops_only_that_server(repo):
+    await repo.save(1, FRACTION_SERVER_ID, [5], keep_days=30, permanent=True)
+    await repo.save(1, 999, [6], keep_days=30, permanent=True)
+    assert await repo.forget_guild(FRACTION_SERVER_ID) == 1
+    assert await repo.pending(1, keep_days=30) == {999: [6]}
