@@ -33,6 +33,7 @@ def make_bot(fraction_guilds, *, fraction_ids=None, mapped_roles=None):
     # has_mapping(guild_id, role_id) -> role_id в множестве замапленных
     bot.role_mapper.has_mapping.side_effect = lambda gid, rid: rid in mapped_roles
     bot.db.log_sync_event = AsyncMock()
+    bot.config.get_main_invite_url.return_value = None
     return bot
 
 
@@ -124,6 +125,18 @@ async def test_on_member_remove_main_server_triggers_revoke_and_dm():
 
     cog.revoke_fraction_roles.assert_awaited_once_with(777)
     member.send.assert_awaited_once()
+    assert "Приглашение" not in member.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_leave_dm_includes_invite_when_configured():
+    bot = make_bot([])
+    bot.config.get_main_invite_url.return_value = "https://discord.gg/saes"
+    cog = MembershipCog(bot)
+    member = MagicMock()
+    member.send = AsyncMock()
+    await cog._notify_user(member)
+    assert "https://discord.gg/saes" in member.send.await_args.args[0]
 
 
 @pytest.mark.asyncio
