@@ -122,6 +122,13 @@ class FactionCommands(app_commands.Group):
     async def settings_cmd(self, interaction: discord.Interaction):
         await open_settings_menu(interaction)
 
+    @app_commands.command(name="saes", description="Какие роли этого сервера дают роли на SAES")
+    async def saes_cmd(self, interaction: discord.Interaction):
+        if not await self._guard(interaction, manager=True):
+            return
+        from bot.ui.role_links import server_view
+        await interaction.response.send_message(view=server_view(self.bot, interaction.guild), ephemeral=True)
+
     @app_commands.command(name="button", description="Разместить или обновить кнопку «Запросить роли»")
     async def button_cmd(self, interaction: discord.Interaction):
         if not await self._guard(interaction, manager=True):
