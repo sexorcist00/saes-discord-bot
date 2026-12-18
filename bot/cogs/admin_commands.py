@@ -100,6 +100,7 @@ class AdminCommandsCog(commands.Cog):
                 "`/roleadmin sync_all` - Синхронизировать всех\n"
                 "`/roleadmin autosync` - Вкл/выкл автосинхронизации\n\n"
                 "**Маппинги:**\n"
+                "`/role_links` - Панель привязок с кнопками (удобнее)\n"
                 "`/roleadmin list_mappings` - Список маппингов\n"
                 "`/roleadmin add_mapping` - Добавить маппинг\n"
                 "`/roleadmin remove_mapping <ID>` - Удалить маппинг\n\n"
@@ -319,7 +320,7 @@ class AdminCommandsCog(commands.Cog):
                 await ctx.send(
                     embed=create_info_embed(
                         "Маппинги ролей не настроены.\n"
-                        "Используйте `!roleadmin add_mapping` для добавления.",
+                        "Привяжите роли панелью `/role_links`.",
                         "Список маппингов пуст"
                     ),
                     ephemeral=True

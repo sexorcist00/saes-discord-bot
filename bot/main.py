@@ -130,6 +130,7 @@ class RoleSyncBot(commands.Bot):
         await self.load_extension("bot.cogs.sync_button")
         await self.load_extension("bot.cogs.role_monitor")
         await self.load_extension("bot.cogs.admin_commands")
+        await self.load_extension("bot.cogs.role_links")
         await self.load_extension("bot.cogs.stats_commands")
         await self.load_extension("bot.cogs.setup_commands")
         await self.load_extension("bot.cogs.membership")
