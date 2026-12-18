@@ -96,7 +96,12 @@ class SweepPreview(discord.ui.LayoutView):
     async def _on_servers(self, interaction: discord.Interaction):
         await interaction.response.defer()
         selected = [int(v) for v in self.servers.values]
-        plan = await self.cog.plan_sweep(selected)
+        try:
+            plan = await self.cog.plan_sweep(selected)
+        except Exception as e:  # noqa: BLE001 — сказать администратору, а не молчать
+            logger.error(f"/saes_sweep: план не составлен: {e}", exc_info=True)
+            await interaction.followup.send(view=v2.fail(_plan_error(e)), ephemeral=True)
+            return
         view = SweepPreview(self.cog, self.owner_id, plan, selected)
         await interaction.edit_original_response(view=view, attachments=[self.plan_file(plan)])
 
@@ -112,8 +117,14 @@ class SweepPreview(discord.ui.LayoutView):
             await interaction.response.edit_message(
                 view=v2.notice("Чистка запущена — ход и итог в сообщении в этом канале."), attachments=[]
             )
-            plan = await self.cog.plan_sweep(self.selected)  # свежие данные на момент запуска
-            await run_with_progress(self.cog, interaction, plan)
+            try:
+                fresh = await self.cog.plan_sweep(self.selected)  # свежие роли на момент запуска
+            except Exception as e:  # noqa: BLE001 — сказать администратору, а не молчать
+                logger.error(f"Чистка не запущена: план не составлен: {e}", exc_info=True)
+                await interaction.followup.send(view=v2.fail(_plan_error(e)), ephemeral=True)
+                return
+            # Только те, кого администратор видел в окне: новые люди — в следующий запуск
+            await run_with_progress(self.cog, interaction, fresh.only_users(self.plan.users))
         finally:
             self.cog.sweep_running = False
 
@@ -156,14 +167,31 @@ async def run_with_progress(cog, interaction: discord.Interaction, plan) -> None
             pass
 
     report = await cog.run_sweep(plan, progress)
-    files = []
-    if report.unreached or report.errors:
-        text = "Не дошло уведомление:\n" + "\n".join(report.unreached or ["—"])
-        if report.errors:
-            text += "\n\nОшибки:\n" + "\n".join(report.errors)
-        files.append(discord.File(io.BytesIO(text.encode("utf-8-sig")), filename="saes-sweep-unreached.txt"))
-    await message.edit(view=progress_view(report, done=True, started_by=starter), attachments=files)
     logger.info(f"Чистка завершена ({starter}): {report}")
+    final = progress_view(report, done=True, started_by=starter)
+    try:
+        await message.edit(view=final, attachments=_report_files(report))
+    except discord.HTTPException as e:
+        # Сообщение о ходе удалили или его нельзя править — итог шлём новым
+        logger.warning(f"Не удалось обновить сообщение чистки: {e}")
+        await interaction.channel.send(view=final, files=_report_files(report),
+                                       allowed_mentions=v2.NO_MENTIONS)
+
+
+def _report_files(report) -> List[discord.File]:
+    if not (report.unreached or report.errors):
+        return []
+    text = "Не дошло уведомление:\n" + "\n".join(report.unreached or ["—"])
+    if report.errors:
+        text += "\n\nОшибки:\n" + "\n".join(report.errors)
+    return [discord.File(io.BytesIO(text.encode("utf-8-sig")), filename="saes-sweep-unreached.txt")]
+
+
+def _plan_error(e: Exception) -> str:
+    from bot.cogs.membership import SweepError
+    if isinstance(e, SweepError):
+        return str(e)
+    return f"Не удалось составить список: {e.__class__.__name__} {e}. Ничего не снято, попробуйте ещё раз."
 
 
 def _empty_report(plan):
@@ -182,11 +210,11 @@ async def open_sweep_preview(cog, interaction: discord.Interaction) -> None:
         await interaction.response.send_message("Чистка уже идёт.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True, thinking=True)
-    from bot.cogs.membership import SweepError
     try:
         plan = await cog.plan_sweep()
-    except SweepError as e:
-        await interaction.followup.send(view=v2.fail(str(e)), ephemeral=True)
+    except Exception as e:  # noqa: BLE001 — иначе окно «думает» вечно
+        logger.error(f"/saes_sweep: план не составлен: {e}", exc_info=True)
+        await interaction.followup.send(view=v2.fail(_plan_error(e)), ephemeral=True)
         return
     await interaction.followup.send(
         view=SweepPreview(cog, interaction.user.id, plan), file=SweepPreview.plan_file(plan), ephemeral=True

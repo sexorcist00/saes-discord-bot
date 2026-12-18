@@ -17,6 +17,8 @@ Cog членства на сервере САЕС. Состоять в Discord �
 """
 
 import asyncio
+import csv
+import io
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
@@ -134,13 +136,33 @@ class SweepPlan:
         return result
 
     def csv(self) -> str:
-        lines = ["user_id,username,server,roles"]
+        """
+        Список для администратора. Ники и названия ролей задают игроки — ячейку,
+        которая начинается с = + - @, Excel выполнил бы как формулу, поэтому
+        перед ней ставится апостроф; кавычки и запятые экранирует модуль csv.
+        """
+        out = io.StringIO()
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(["user_id", "username", "server", "roles"])
         for gp in self.guilds:
             for member, roles in gp.targets:
-                names = "; ".join(r.name.replace(",", " ") for r in roles)
-                lines.append(f"{member.id},{str(member).replace(',', ' ')},"
-                             f"{gp.guild.name.replace(',', ' ')},{names}")
-        return "\n".join(lines)
+                writer.writerow([member.id, _cell(str(member)), _cell(gp.guild.name),
+                                 _cell("; ".join(r.name for r in roles))])
+        return out.getvalue().rstrip("\n")
+
+    def only_users(self, user_ids) -> "SweepPlan":
+        """Тот же план, но только для этих людей (кого администратор видел в окне)."""
+        keep = set(user_ids)
+        return SweepPlan(guilds=[
+            SweepGuildPlan(guild=gp.guild, targets=[t for t in gp.targets if t[0].id in keep],
+                           skipped_admins=gp.skipped_admins, channel=gp.channel,
+                           channel_note=gp.channel_note)
+            for gp in self.guilds
+        ])
+
+
+def _cell(value: str) -> str:
+    return "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
 
 
 @dataclass
@@ -379,43 +401,56 @@ class MembershipCog(commands.Cog):
         report = SweepReport(users_total=len(users))
         for index, (user_id, places) in enumerate(users.items(), 1):
             try:
-                status = await self.in_saes(user_id)
-                if status is None:
-                    report.errors.append(f"{user_id}: не удалось проверить членство в САЕС — не тронут")
-                    continue
-                if status:
-                    report.joined_meanwhile += 1
-                    continue
-                removed: Removed = []
-                for guild, _ in places:
-                    member = guild.get_member(user_id)
-                    if member is None or member.guild_permissions.administrator:
-                        continue
-                    roles = await self._strip(guild, member, permanent=True,
-                                              reason="Игрока нет в Discord-сервере САЕС (чистка)")
-                    if roles:
-                        removed.append((guild, roles))
-                if not removed:
-                    continue
-                report.users_done += 1
-                report.roles_removed += sum(len(r) for _, r in removed)
-                user = places[0][1]
-                result = await self.notify(user, removed, missing_dm([g for g, _ in removed], self.invite),
-                                           missing_thread(self.invite))
-                if result.dm:
-                    report.dm_ok += 1
-                elif result.threads and not result.failed_guilds:
-                    report.thread_ok += 1
-                else:
-                    where = ", ".join(g.name for g in result.failed_guilds)
-                    report.unreached.append(f"{user_id} {user} — не дошло на: {where}")
+                await self._sweep_one(report, user_id, places)
             except Exception as e:  # noqa: BLE001 — один игрок не должен остановить чистку
                 logger.error(f"Чистка: ошибка на {user_id}: {e}", exc_info=True)
                 report.errors.append(f"{user_id}: {e}")
+            # Темп и ход — для каждого, в том числе пропущенного: иначе при сбоях
+            # Discord запросы идут без паузы, а сообщение о ходе замирает
             if progress and index % SWEEP_PROGRESS_EVERY == 0:
                 await progress(report)
             await asyncio.sleep(SWEEP_DELAY_SECONDS)
         return report
+
+    async def _sweep_one(self, report: SweepReport, user_id: int,
+                         places: List[Tuple[discord.Guild, discord.Member]]) -> None:
+        status = await self.in_saes(user_id)
+        if status is None:
+            report.errors.append(f"{user_id}: не удалось проверить членство в САЕС — не тронут")
+            return
+        if status:
+            report.joined_meanwhile += 1
+            return
+        removed: Removed = []
+        for guild, _ in places:
+            member = guild.get_member(user_id)
+            if member is None or member.guild_permissions.administrator:
+                continue
+            roles = await self._strip(guild, member, permanent=True,
+                                      reason="Игрока нет в Discord-сервере САЕС (чистка)")
+            if roles:
+                removed.append((guild, roles))
+        if not removed:
+            return
+        main = self.bot.get_guild(self.bot.config.get_main_server_id())
+        if main is not None and main.get_member(user_id) is not None:
+            # Зашёл в САЕС, пока снимали: событие входа могло прийти раньше, чем
+            # роли записались, — возвращаем сами и не пугаем уведомлением
+            await self.restore_roles(user_id)
+            report.joined_meanwhile += 1
+            return
+        report.users_done += 1
+        report.roles_removed += sum(len(r) for _, r in removed)
+        user = places[0][1]
+        result = await self.notify(user, removed, missing_dm([g for g, _ in removed], self.invite),
+                                   missing_thread(self.invite))
+        if result.dm:
+            report.dm_ok += 1
+        elif result.threads and not result.failed_guilds:
+            report.thread_ok += 1
+        else:
+            where = ", ".join(g.name for g in result.failed_guilds)
+            report.unreached.append(f"{user_id} {user} — не дошло на: {where}")
 
     @app_commands.command(name="saes_sweep",
                           description="Снять роли на фракционных серверах у всех, кого нет в САЕС")
