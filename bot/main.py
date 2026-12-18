@@ -68,6 +68,14 @@ class RoleSyncBot(commands.Bot):
         self.forum_provider = None
         self.request_validator = None
 
+        # Каллауты: хранилище и Telegram-бот (создаются в cog callouts)
+        self.callouts = None
+        self.callout_tg = None
+
+        # Блокировки синхронизации команд по серверам: несколько cogs добавляют
+        # свои группы на один сервер, и их sync не должны обгонять друг друга
+        self._guild_sync_locks: dict[int, asyncio.Lock] = {}
+
         # Флаг готовности
         self.is_ready = False
 
@@ -134,6 +142,13 @@ class RoleSyncBot(commands.Bot):
         else:
             logger.info("Запросник ролей фракций отключён в конфиге")
 
+        # Каллауты (опционально): запросы в другие фракции → Telegram-беседы
+        if self.config.is_callouts_enabled():
+            await self.load_extension("bot.cogs.callouts")
+            logger.info("Каллауты включены")
+        else:
+            logger.info("Каллауты отключены в конфиге")
+
         # ObjMapper: команда выдачи токена + HTTP API авторизации (опционально)
         if self.config.is_objmapper_enabled():
             try:
@@ -154,6 +169,13 @@ class RoleSyncBot(commands.Bot):
             logger.info("ObjMapper API отключён в конфиге")
 
         logger.info("Setup hook завершен")
+
+    async def sync_guild_tree(self, guild: discord.abc.Snowflake) -> None:
+        """Синхронизировать команды сервера. Payload собирается под блокировкой,
+        поэтому последний sync всегда несёт все добавленные к этому моменту группы."""
+        lock = self._guild_sync_locks.setdefault(guild.id, asyncio.Lock())
+        async with lock:
+            await self.tree.sync(guild=guild)
 
     async def _fire_tick_loop(self):
         """Фоновый tick пожара (раз в секунду): heat/реквью/GC + раздача заданий
@@ -296,6 +318,14 @@ class RoleSyncBot(commands.Bot):
                 logger.info("ObjMapper API остановлен")
             except Exception as e:
                 logger.error(f"Ошибка остановки ObjMapper API: {e}", exc_info=True)
+
+        # Останавливаем Telegram-бота каллаутов (до закрытия БД)
+        if self.callout_tg:
+            try:
+                await self.callout_tg.close()
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"Ошибка остановки Telegram-бота: {e}", exc_info=True)
+            self.callout_tg = None
 
         # Закрываем провайдер форума (HTTP-сессию)
         if self.forum_provider:

@@ -262,6 +262,44 @@ class Config:
         """Через сколько часов второе (последнее) напоминание"""
         return float(self._requests_section().get('reminder_second_hours', 6))
 
+    # ============ Геттеры для каллаутов (запросы → Telegram) ============
+
+    def _callouts_section(self) -> Dict[str, Any]:
+        """Секция callouts (может отсутствовать)"""
+        return self._config.get('callouts', {}) or {}
+
+    def is_callouts_enabled(self) -> bool:
+        return bool(self._callouts_section().get('enabled', False))
+
+    def _id_list(self, raw, what: str) -> List[int]:
+        result = []
+        for rid in raw or []:
+            if rid is None or str(rid).strip() == '':
+                continue
+            try:
+                result.append(int(rid))
+            except (TypeError, ValueError):
+                logger.warning(f"Некорректный ID ({what}) в конфиге: {rid!r}")
+        return result
+
+    def get_callout_leader_role_ids(self) -> List[int]:
+        """Роли «Лидер» на главном сервере: их обладатели получают коды"""
+        return self._id_list(self._callouts_section().get('leader_role_ids'), 'callouts.leader_role_ids')
+
+    def get_callout_source_role_ids(self) -> List[int]:
+        """Роли фракций-отправителей (у них свой Discord: LSPD, LSSD…) на главном сервере"""
+        return self._id_list(self._callouts_section().get('source_role_ids'), 'callouts.source_role_ids')
+
+    def get_callout_target_role_ids(self) -> List[int]:
+        """Роли фракций-получателей (беседы Telegram: суд, прокуратура…) на главном сервере"""
+        return self._id_list(self._callouts_section().get('target_role_ids'), 'callouts.target_role_ids')
+
+    def get_callout_cooldown_minutes(self) -> int:
+        return max(0, int(self._callouts_section().get('cooldown_minutes', 3)))
+
+    def get_callout_code_ttl_minutes(self) -> int:
+        return max(1, int(self._callouts_section().get('code_ttl_minutes', 30)))
+
     def is_auto_sync_enabled(self) -> bool:
         """Проверить включена ли автоматическая синхронизация"""
         return self._config['sync'].get('auto_sync_enabled', True)

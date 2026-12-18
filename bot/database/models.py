@@ -313,6 +313,11 @@ async def initialize_database(db_path: str) -> None:
             await create_faction_requests_schema(db)
             logger.debug("Таблицы запросника ролей фракций созданы")
 
+            # Каллауты: запросы в суд/прокуратуру и др. → Telegram-беседы фракций
+            from bot.database.callouts import create_schema as create_callouts_schema
+            await create_callouts_schema(db)
+            logger.debug("Таблицы каллаутов созданы")
+
             await db.commit()
             logger.info("База данных успешно инициализирована")
 
