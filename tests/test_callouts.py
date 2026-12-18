@@ -4,7 +4,7 @@
 """
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import discord
 import pytest
@@ -299,6 +299,7 @@ async def test_send_callout_handles_kicked_and_migrated_chats(tg, repo):
 
 
 LSSD = 333
+MEMBER_ROLE = 777  # роль сотрудника на сервере фракции
 NAMES = {LSPD: "LSPD", LSSD: "LSSD", COURT: "Суд"}
 
 
@@ -315,7 +316,7 @@ def make_client(repo, tg=None, *, main_id=1, leader_ids=(900,), source_ids=(LSPD
     return SimpleNamespace(callouts=repo, callout_tg=tg, config=config, faction_requests=None)
 
 
-def make_interaction(client, *, guild_id=G1, user_roles=(), admin=False):
+def make_interaction(client, *, guild_id=G1, user_roles=(MEMBER_ROLE,), admin=False):
     roles = [SimpleNamespace(id=r) for r in user_roles]
     user = SimpleNamespace(id=5, name="john_doe", display_name="John", roles=roles,
                            guild_permissions=SimpleNamespace(administrator=admin, manage_guild=False))
@@ -432,6 +433,7 @@ async def test_entry_button_checks(repo):
     assert "не верифицирован" in inter.response.send_message.call_args.kwargs["content"]
 
     await repo.verify_guild(G1, LSPD, "LSPD", 5)
+    await repo.set_sender_roles(G1, [MEMBER_ROLE])
     inter = make_interaction(client)
     await ui.EntryButton().callback(inter)
     assert "ни одна фракция" in inter.response.send_message.call_args.kwargs["content"]
@@ -454,6 +456,7 @@ def fill_modal(modal, target):
 
 async def test_callout_modal_sends_and_starts_cooldown(repo):
     await repo.verify_guild(G1, LSPD, "LSPD", 5)
+    await repo.set_sender_roles(G1, [MEMBER_ROLE])
     await repo.link_chat(-100, COURT, "Суд", "Суд", 1)
     tg = SimpleNamespace(send_callout=AsyncMock(return_value=1))
     client = make_client(repo, tg)
@@ -477,6 +480,7 @@ async def test_callout_modal_sends_and_starts_cooldown(repo):
 
 async def test_callout_modal_reports_failed_delivery_without_cooldown(repo):
     await repo.verify_guild(G1, LSPD, "LSPD", 5)
+    await repo.set_sender_roles(G1, [MEMBER_ROLE])
     await repo.link_chat(-100, COURT, "Суд", "Суд", 1)
     tg = SimpleNamespace(send_callout=AsyncMock(return_value=0))
     client = make_client(repo, tg)
@@ -546,3 +550,80 @@ async def test_setup_channels_reports_missing_permissions(repo):
     guild.create_category = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "no"))
     ok, text = await ui.setup_channels(client, guild, rec)
     assert not ok and "Управление каналами" in text
+
+
+async def test_only_faction_members_can_send(repo):
+    tg = SimpleNamespace(send_callout=AsyncMock(return_value=1))
+    client = make_client(repo, tg)
+    await repo.verify_guild(G1, LSPD, "LSPD", 5)
+    await repo.link_chat(-100, COURT, "Суд", "Суд", 1)
+
+    # Роли не выбраны — гость получает отказ
+    guest = make_interaction(client, user_roles=())
+    await ui.EntryButton().callback(guest)
+    assert "только участники фракции LSPD" in guest.response.send_message.call_args.kwargs["content"]
+    member = make_interaction(client)
+    await ui.EntryButton().callback(member)
+    assert "только участники" in member.response.send_message.call_args.kwargs["content"]
+    # Руководство сервера может всегда
+    boss = make_interaction(client, user_roles=())
+    boss.user.guild_permissions.manage_guild = True
+    await ui.EntryButton().callback(boss)
+    boss.response.send_modal.assert_awaited_once()
+
+    # Роль выбрана — сотрудник проходит, гость нет
+    await repo.set_sender_roles(G1, [MEMBER_ROLE, MEMBER_ROLE])
+    assert (await repo.get_guild(G1)).sender_role_ids == [MEMBER_ROLE]
+    member = make_interaction(client)
+    await ui.EntryButton().callback(member)
+    member.response.send_modal.assert_awaited_once()
+
+    # Форма тоже перепроверяет роль (роль могли снять, пока заполняли)
+    modal = ui.CalloutModal(await repo.list_targets())
+    fill_modal(modal, COURT)
+    guest = make_interaction(client, user_roles=())
+    await modal.on_submit(guest)
+    assert "только участники" in all_text(guest.followup.send.call_args.kwargs["view"])
+    tg.send_callout.assert_not_awaited()
+
+
+async def test_roles_select_saves_and_needs_manager(repo):
+    client = make_client(repo)
+    rec = await repo.verify_guild(G1, LSPD, "LSPD", 5)
+    guild = MagicMock()
+    guild.id = G1
+    guild.get_role = lambda rid: discord.Object(id=rid) if rid == MEMBER_ROLE else None
+    view = ui.roles_view(guild, rec, lead="✅ Готово")
+    assert "Роли не выбраны" in all_text(view)
+    view.to_components()  # раскладка валидна для Discord
+
+    select = next(i for i in view.walk_children() if isinstance(i, ui.SenderRolesSelect))
+    inter = make_interaction(client, user_roles=())
+    inter.guild = guild
+    inter.response.edit_message = AsyncMock()
+    chosen = PropertyMock(return_value=[SimpleNamespace(id=MEMBER_ROLE)])
+    with patch.object(ui.SenderRolesSelect, "values", new_callable=lambda: chosen):
+        await select.callback(inter)
+        assert "Роли выбирают" in inter.response.send_message.call_args.kwargs["content"]
+        assert (await repo.get_guild(G1)).sender_role_ids == []
+
+        inter.user.guild_permissions.manage_guild = True
+        await select.callback(inter)
+    assert (await repo.get_guild(G1)).sender_role_ids == [MEMBER_ROLE]
+    assert f"<@&{MEMBER_ROLE}>" in all_text(inter.response.edit_message.call_args.kwargs["view"])
+
+
+async def test_schema_upgrade_adds_sender_roles_to_old_guilds_table(tmp_path):
+    import aiosqlite
+    from bot.database.callouts import create_schema
+    path = str(tmp_path / "old.db")
+    async with aiosqlite.connect(path) as db:
+        await db.execute("CREATE TABLE callout_guilds (guild_id INTEGER PRIMARY KEY, "
+                         "faction_role_id INTEGER NOT NULL, faction_name TEXT NOT NULL, "
+                         "verified_by INTEGER NOT NULL, verified_at TIMESTAMP, category_id INTEGER, "
+                         "requests_channel_id INTEGER, lounge_channel_id INTEGER, entry_message_id INTEGER)")
+        await db.execute("INSERT INTO callout_guilds (guild_id, faction_role_id, faction_name, verified_by) "
+                         "VALUES (1, 2, 'LSPD', 3)")
+        await create_schema(db)
+        async with db.execute("SELECT sender_role_ids FROM callout_guilds") as cur:
+            assert (await cur.fetchone())[0] == "[]"

@@ -13,7 +13,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 import aiosqlite
@@ -38,7 +39,8 @@ SCHEMA = [
         category_id INTEGER,
         requests_channel_id INTEGER,
         lounge_channel_id INTEGER,
-        entry_message_id INTEGER
+        entry_message_id INTEGER,
+        sender_role_ids TEXT NOT NULL DEFAULT '[]'
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_callout_guilds_faction ON callout_guilds(faction_role_id)",
@@ -87,19 +89,32 @@ SCHEMA = [
 
 
 # Колонки, добавленные после первого выката (досоздаются через ALTER TABLE)
-CHATS_ADDED_COLUMNS = {"faction_name": "TEXT"}
+ADDED_COLUMNS = {
+    "callout_chats": {"faction_name": "TEXT"},
+    "callout_guilds": {"sender_role_ids": "TEXT NOT NULL DEFAULT '[]'"},
+}
 
 
 async def create_schema(db: aiosqlite.Connection) -> None:
     """Создать таблицы каллаутов и догнать схему (вызывается из initialize_database)."""
     for sql in SCHEMA:
         await db.execute(sql)
-    async with db.execute("PRAGMA table_info(callout_chats)") as cursor:
-        existing = {row[1] for row in await cursor.fetchall()}
-    for column, ddl in CHATS_ADDED_COLUMNS.items():
-        if column not in existing:
-            await db.execute(f"ALTER TABLE callout_chats ADD COLUMN {column} {ddl}")
-            logger.info(f"callout_chats: добавлена колонка {column}")
+    for table, columns in ADDED_COLUMNS.items():
+        async with db.execute(f"PRAGMA table_info({table})") as cursor:
+            existing = {row[1] for row in await cursor.fetchall()}
+        for column, ddl in columns.items():
+            if column not in existing:
+                await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+                logger.info(f"{table}: добавлена колонка {column}")
+
+
+def _ids(raw: Optional[str]) -> List[int]:
+    if not raw:
+        return []
+    try:
+        return [int(x) for x in json.loads(raw)]
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return []
 
 
 @dataclass
@@ -112,6 +127,8 @@ class CalloutGuild:
     requests_channel_id: Optional[int] = None
     lounge_channel_id: Optional[int] = None
     entry_message_id: Optional[int] = None
+    # Роли этого сервера, с которыми можно отправлять запросы (пусто — никто)
+    sender_role_ids: List[int] = field(default_factory=list)
 
     @classmethod
     def from_row(cls, row) -> "CalloutGuild":
@@ -124,6 +141,7 @@ class CalloutGuild:
             requests_channel_id=row["requests_channel_id"],
             lounge_channel_id=row["lounge_channel_id"],
             entry_message_id=row["entry_message_id"],
+            sender_role_ids=_ids(row["sender_role_ids"]),
         )
 
 
@@ -226,6 +244,12 @@ class CalloutsRepository:
         await self._execute(
             f"UPDATE callout_guilds SET {assignments} WHERE guild_id = ?",
             (*fields.values(), guild_id),
+        )
+
+    async def set_sender_roles(self, guild_id: int, role_ids: List[int]) -> None:
+        await self._execute(
+            "UPDATE callout_guilds SET sender_role_ids = ? WHERE guild_id = ?",
+            (json.dumps(sorted(set(int(r) for r in role_ids))), guild_id),
         )
 
     async def list_guilds(self) -> List[CalloutGuild]:

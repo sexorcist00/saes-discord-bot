@@ -323,10 +323,64 @@ def entry_view(faction_name: str) -> discord.ui.LayoutView:
             "Укажите, кто вы и из какого ведомства.",
             "Опишите, что требуется и в какой ситуации.",
             "Оставьте Telegram или ВК — по нему с вами свяжутся.",
+            f"Отправлять запросы могут только участники фракции {v2.esc(faction_name)}.",
         ]),
         v2.row(EntryButton()),
         color=v2.COLOR_INFO,
     )
+
+
+# ─────────────── Кто может отправлять запросы ───────────────
+
+
+async def can_send(client, member, record: CalloutGuild) -> bool:
+    """Участник фракции: есть одна из выбранных ролей сервера. Руководство — всегда."""
+    have = {r.id for r in getattr(member, "roles", [])}
+    if have.intersection(record.sender_role_ids):
+        return True
+    return await can_manage(client, member)
+
+
+class SenderRolesSelect(discord.ui.RoleSelect):
+    def __init__(self, guild: discord.Guild, record: CalloutGuild):
+        current = [r for r in (guild.get_role(rid) for rid in record.sender_role_ids) if r is not None]
+        super().__init__(
+            placeholder="Роли участников фракции",
+            min_values=0, max_values=MAX_SELECT_OPTIONS,
+            default_values=current,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        client = interaction.client
+        if not await can_manage(client, interaction.user):
+            await reply(interaction, "❌ Роли выбирают те, кто управляет сервером.")
+            return
+        repo = repo_of(client)
+        if await repo.get_guild(interaction.guild.id) is None:
+            await interaction.response.edit_message(view=v2.fail("Сервер больше не верифицирован."))
+            return
+        await repo.set_sender_roles(interaction.guild.id, [r.id for r in self.values])
+        record = await repo.get_guild(interaction.guild.id)
+        logger.info(f"[{interaction.guild.id}] Роли отправителей: {record.sender_role_ids} ({interaction.user.id})")
+        await interaction.response.edit_message(view=roles_view(interaction.guild, record))
+
+
+def roles_view(guild: discord.Guild, record: CalloutGuild, lead: Optional[str] = None) -> discord.ui.LayoutView:
+    """Панель выбора ролей, с которыми можно отправлять запросы."""
+    roles = [f"<@&{rid}>" for rid in record.sender_role_ids if guild.get_role(rid) is not None]
+    status = ("Сейчас могут: " + ", ".join(roles)) if roles else \
+        "⚠️ Роли не выбраны — запросы может отправлять только руководство сервера."
+    blocks = []
+    if lead:
+        blocks += [lead, v2.sep()]
+    blocks += [
+        "### 👥 Кто может отправлять запросы\n"
+        "Выберите роли участников фракции. Гости и все без этих ролей увидят канал, "
+        "но кнопка им откажет.",
+        status,
+        v2.row(SenderRolesSelect(guild, record)),
+    ]
+    return v2.panel(*blocks, color=v2.COLOR_SETTINGS if not lead else v2.COLOR_OK, timeout=600)
 
 
 def _channel(guild: discord.Guild, channel_id: Optional[int], kind):
@@ -439,8 +493,13 @@ async def check_can_send(interaction: discord.Interaction) -> Optional[List[dict
     """Проверки перед формой. Нельзя — сам отвечает и возвращает None; иначе — адресаты."""
     client = interaction.client
     repo = repo_of(client)
-    if interaction.guild is None or await repo.get_guild(interaction.guild.id) is None:
+    record = await repo.get_guild(interaction.guild.id) if interaction.guild is not None else None
+    if record is None:
         await reply(interaction, "❌ Запросы на этом сервере не работают: сервер не верифицирован.")
+        return None
+    if not await can_send(client, interaction.user, record):
+        await reply(interaction, f"❌ Отправлять запросы могут только участники фракции "
+                                 f"{v2.esc(record.faction_name)}.")
         return None
     if client.callout_tg is None:
         await reply(interaction, "❌ Связь с Telegram сейчас недоступна. Попробуйте позже.")
@@ -497,8 +556,13 @@ class CalloutModal(discord.ui.Modal):
         user = interaction.user
 
         tg = client.callout_tg
-        if tg is None or await repo.get_guild(guild.id) is None:
+        record = await repo.get_guild(guild.id)
+        if tg is None or record is None:
             await reply(interaction, v2.fail("Запросы сейчас не принимаются. Попробуйте позже."))
+            return
+        if not await can_send(client, user, record):
+            await reply(interaction, v2.fail(f"Отправлять запросы могут только участники фракции "
+                                             f"{v2.esc(record.faction_name)}."))
             return
         wait = cooldown_remaining_minutes(
             await repo.last_request_age_seconds(user.id), client.config.get_callout_cooldown_minutes()

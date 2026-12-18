@@ -5,7 +5,7 @@ Cog каллаутов: запросы в суд, прокуратуру и др
       /callout code  — код верификации сервера фракции-отправителя (LSPD, LSSD…);
       /callout link  — код привязки беседы Telegram фракции-получателя (суд, прокуратура…);
       /callout chats — беседы фракции-получателя и отвязка;
-  • на остальных серверах (фракции-отправители): /callout verify | setup;
+  • на остальных серверах (фракции-отправители): /callout verify | setup | roles;
   • постоянная кнопка «Подать запрос» (DynamicItem, переживает рестарт);
   • Telegram-бот (токен CALLOUT_TG_TOKEN) — запускается с повторами, если
     Telegram при старте недоступен.
@@ -84,7 +84,18 @@ class FactionCalloutCommands(app_commands.Group):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         ok, text = await ui.setup_channels(self.bot, interaction.guild, record)
-        await ui.reply(interaction, v2.ok(text) if ok else v2.fail(text))
+        if not ok:
+            await ui.reply(interaction, v2.fail(text))
+            return
+        record = await self.bot.callouts.get_guild(interaction.guild.id)
+        await ui.reply(interaction, ui.roles_view(interaction.guild, record, lead=f"✅ {text}"))
+
+    @app_commands.command(name="roles", description="Роли участников фракции, которые могут отправлять запросы")
+    async def roles_cmd(self, interaction: discord.Interaction):
+        record = await self._guard(interaction)
+        if record is None:
+            return
+        await ui.reply(interaction, ui.roles_view(interaction.guild, record))
 
 
 class CalloutsCog(commands.Cog):
