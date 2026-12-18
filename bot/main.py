@@ -51,6 +51,7 @@ class RoleSyncBot(commands.Bot):
 
         # HTTP API авторизации ObjMapper (aiohttp runner, создаётся в setup_hook)
         self.objmapper_api_runner = None
+        self.roles_api_runner = None
 
         # Координатор пожара ObjMapper + его фоновая tick-задача (создаются в setup_hook)
         self.fire = None
@@ -168,6 +169,12 @@ class RoleSyncBot(commands.Bot):
                 logger.error(f"Ошибка инициализации ObjMapper API: {e}", exc_info=True)
         else:
             logger.info("ObjMapper API отключён в конфиге")
+
+        try:
+            from bot.api.roles import start_roles_api
+            self.roles_api_runner = await start_roles_api(self)
+        except Exception:
+            logger.exception("Ошибка запуска API ролей сайта")
 
         logger.info("Setup hook завершен")
 
@@ -311,6 +318,12 @@ class RoleSyncBot(commands.Bot):
                 await self._fire_task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
+
+        if self.roles_api_runner:
+            try:
+                await self.roles_api_runner.cleanup()
+            except Exception:
+                logger.exception("Ошибка остановки API ролей сайта")
 
         # Останавливаем HTTP API ObjMapper
         if self.objmapper_api_runner:
