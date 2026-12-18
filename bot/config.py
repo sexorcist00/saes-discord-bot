@@ -203,6 +203,10 @@ class Config:
         url = str(self._config['bot'].get('main_invite_url') or '').strip()
         return url if url.startswith('https://') else None
 
+    def get_role_restore_days(self) -> int:
+        """Сколько дней помнить роли, снятые при выходе с САЕС, чтобы вернуть их."""
+        return max(0, int(self._config['bot'].get('role_restore_days', 30)))
+
     def get_command_prefix(self) -> str:
         """Получить префикс команд"""
         return self._config['bot'].get('command_prefix', '!')

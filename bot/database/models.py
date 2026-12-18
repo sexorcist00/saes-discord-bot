@@ -318,6 +318,10 @@ async def initialize_database(db_path: str) -> None:
             await create_callouts_schema(db)
             logger.debug("Таблицы каллаутов созданы")
 
+            # Роли, снятые при выходе с САЕС (для возврата при возвращении)
+            from bot.database.revoked_roles import create_schema as create_revoked_roles_schema
+            await create_revoked_roles_schema(db)
+
             await db.commit()
             logger.info("База данных успешно инициализирована")
 

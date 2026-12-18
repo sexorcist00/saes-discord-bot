@@ -255,3 +255,25 @@ async def test_place_entry_message_replaces_legacy_embed_message(repo):
     view = channel.send.await_args.kwargs["view"]
     assert isinstance(view, discord.ui.LayoutView)
     assert (await repo.get_settings(GID)).button_message_id == 2
+
+
+async def test_deleted_card_and_channel_close_pending_requests(repo):
+    for mid, channel in ((900, 10), (901, 10), (902, 11)):
+        await repo.create_request(
+            message_id=mid, guild_id=1001, channel_id=channel, user_id=mid, ic_nickname="a",
+            ooc_nickname="b", requested_roles="c", forum_account="d",
+        )
+    bot = make_bot([1])
+    bot.faction_requests = repo
+    cog = FactionRequestsCog(bot)
+
+    await cog.on_raw_message_delete(SimpleNamespace(guild_id=1001, message_id=900))
+    assert (await repo.get_request(900))["status"] == "deleted"
+    assert (await repo.get_request(901))["status"] == "pending"
+
+    await cog.on_guild_channel_delete(SimpleNamespace(id=10, guild=SimpleNamespace(id=1001)))
+    assert (await repo.get_request(901))["status"] == "deleted"
+    assert (await repo.get_request(902))["status"] == "pending"
+
+    await cog.on_raw_bulk_message_delete(SimpleNamespace(guild_id=1001, message_ids={902}))
+    assert (await repo.get_request(902))["status"] == "deleted"

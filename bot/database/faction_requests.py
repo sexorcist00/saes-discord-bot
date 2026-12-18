@@ -376,6 +376,14 @@ class FactionRequestsRepository:
             (message_id,),
         )
 
+    async def mark_channel_requests_deleted(self, channel_id: int) -> int:
+        """Канал проверки удалён: все его открытые заявки закрываются как deleted."""
+        cursor = await self._execute(
+            "UPDATE role_requests SET status = 'deleted' WHERE channel_id = ? AND status = 'pending'",
+            (channel_id,),
+        )
+        return cursor.rowcount
+
     async def set_outcome_note(self, message_id: int, note: Optional[str]) -> None:
         await self._execute(
             "UPDATE role_requests SET outcome_note = ? WHERE message_id = ?", (note, message_id)
