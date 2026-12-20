@@ -265,7 +265,9 @@ async def chats_view(client, factions: List[core.FactionRole]) -> discord.ui.Lay
     chats = await repo_of(client).list_chats_of([f.role_id for f in factions])
     names = ", ".join(v2.esc(f.name) for f in factions)
     lines = [
-        f"{v2.esc(c.get('title') or 'Беседа ' + str(c['chat_id']))} — {v2.esc(c.get('faction_name') or '')}"
+        f"{v2.esc(c.get('title') or 'Беседа ' + str(c['chat_id']))}"
+        + (f" (тема «{v2.esc(c.get('thread_title') or str(c['thread_id']))}»)" if c.get("thread_id") else "")
+        + f" — {v2.esc(c.get('faction_name') or '')}"
         for c in chats
     ]
     blocks = [

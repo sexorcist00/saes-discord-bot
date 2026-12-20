@@ -8,7 +8,10 @@ long polling (getUpdates), без отдельного фреймворка.
   /link КОД  — привязать беседу к фракции-получателю (код выдаёт лидер этой
                фракции на главном сервере САЕС командой /callout link);
   /unlink    — отвязать (только администраторы беседы);
-  /status    — к какой фракции привязана беседа.
+  /status    — к какой фракции привязана беседа и в какую тему идут запросы;
+  /here      — в беседе-форуме (с темами): запросы будут приходить в эту тему
+               (только администраторы беседы; в General — обратно в общий чат).
+               /link, отправленный внутри темы, сразу запоминает и её.
 Бота удалили из беседы — привязка снимается сама. Группа стала супергруппой —
 chat_id обновляется.
 """
@@ -31,6 +34,25 @@ POLL_TIMEOUT = 50          # секунд long polling
 GROUP_TYPES = {"group", "supergroup"}
 ADMIN_STATUSES = {"creator", "administrator"}
 GONE_STATUSES = {"left", "kicked"}
+
+
+def topic_of(message: dict) -> tuple:
+    """(id темы, название) для сообщения в теме форума; (None, None) — общий чат / не форум."""
+    if not message.get("is_topic_message") or not message.get("message_thread_id"):
+        return None, None
+    created = (message.get("reply_to_message") or {}).get("forum_topic_created") or {}
+    return int(message["message_thread_id"]), created.get("name")
+
+
+def where_topic(chat: dict) -> str:
+    title = chat.get("thread_title")
+    return f"«{title}»" if title else f"№{chat.get('thread_id')}"
+
+
+def _topic_problem(description: str) -> bool:
+    text = (description or "").lower()
+    return "thread not found" in text or "topic_closed" in text or "topic_deleted" in text \
+        or "topic not found" in text
 
 
 class TelegramError(Exception):
@@ -172,6 +194,8 @@ class CalloutTelegram:
             await self._cmd_link(chat, message, command.args)
         elif command.name == "unlink":
             await self._cmd_unlink(chat, message)
+        elif command.name == "here":
+            await self._cmd_here(chat, message)
         elif command.name in {"status", "start", "help"}:
             await self._cmd_status(chat, message)
 
@@ -181,7 +205,8 @@ class CalloutTelegram:
             "Я пересылаю запросы из Discord фракций в беседы Telegram.\n\n"
             f"1. Добавьте {bot} в беседу.\n"
             "2. Лидер вашей фракции на главном Discord-сервере SAES выполняет /callout link и получает код.\n"
-            f"3. В беседе напишите: /link{self._mention()} КОД"
+            f"3. В беседе напишите: /link{self._mention()} КОД\n"
+            f"4. Если в беседе есть темы — напишите /here{self._mention()} в теме, куда слать запросы."
         )
 
     def _mention(self) -> str:
@@ -201,9 +226,38 @@ class CalloutTelegram:
         user_id = (message.get("from") or {}).get("id")
         await self.repo.link_chat(chat_id, found.faction_role_id, found.faction_name,
                                   chat.get("title"), user_id)
-        logger.info(f"Беседа {chat_id} ({chat.get('title')}) привязана к фракции {found.faction_name}")
-        await self._reply(chat_id, message, f"Готово: беседа привязана к фракции {found.faction_name}. "
-                                            "Сюда будут приходить запросы из Discord.")
+        thread_id, thread_title = topic_of(message)
+        if thread_id:
+            await self.repo.set_chat_thread(chat_id, thread_id, thread_title)
+        logger.info(f"Беседа {chat_id} ({chat.get('title')}) привязана к фракции {found.faction_name}"
+                    + (f", тема {thread_id}" if thread_id else ""))
+        text = f"Готово: беседа привязана к фракции {found.faction_name}. "
+        if thread_id:
+            text += "Запросы из Discord будут приходить в эту тему."
+        elif chat.get("is_forum"):
+            text += (f"Запросы будут приходить в общий чат. Чтобы получать их в отдельной теме, "
+                     f"напишите /here{self._mention()} в этой теме.")
+        else:
+            text += "Сюда будут приходить запросы из Discord."
+        await self._reply(chat_id, message, text)
+
+    async def _cmd_here(self, chat: dict, message: dict) -> None:
+        chat_id = int(chat["id"])
+        if await self.repo.get_chat(chat_id) is None:
+            await self._reply(chat_id, message, "Беседа не привязана — сначала /link КОД.\n\n" + self._howto_text())
+            return
+        if not chat.get("is_forum"):
+            await self._reply(chat_id, message, "В этой беседе нет тем — запросы и так приходят сюда.")
+            return
+        user_id = (message.get("from") or {}).get("id")
+        if not await self._is_chat_admin(chat_id, user_id):
+            await self._reply(chat_id, message, "Выбрать тему для запросов могут только администраторы беседы.")
+            return
+        thread_id, thread_title = topic_of(message)
+        await self.repo.set_chat_thread(chat_id, thread_id, thread_title)
+        logger.info(f"Беседа {chat_id}: запросы — в тему {thread_id} ({thread_title})")
+        await self._reply(chat_id, message, "Готово: запросы из Discord будут приходить в эту тему."
+                          if thread_id else "Готово: запросы из Discord будут приходить в общий чат (General).")
 
     async def _cmd_unlink(self, chat: dict, message: dict) -> None:
         chat_id = int(chat["id"])
@@ -223,7 +277,12 @@ class CalloutTelegram:
             await self._reply(chat_id, message, "Беседа не привязана.\n\n" + self._howto_text())
             return
         name = linked.get("faction_name") or str(linked["faction_role_id"])
-        await self._reply(chat_id, message, f"Беседа привязана к фракции {name}.")
+        text = f"Беседа привязана к фракции {name}."
+        if linked.get("thread_id"):
+            text += f" Запросы приходят в тему {where_topic(linked)}."
+        elif chat.get("is_forum"):
+            text += f" Запросы приходят в общий чат (General); выбрать тему — /here{self._mention()} в ней."
+        await self._reply(chat_id, message, text)
 
     async def _is_chat_admin(self, chat_id: int, user_id: Optional[int]) -> bool:
         if user_id is None:
@@ -238,6 +297,7 @@ class CalloutTelegram:
         try:
             await self.client.call(
                 "sendMessage", chat_id=chat_id, text=text,
+                message_thread_id=topic_of(message)[0],
                 reply_parameters={"message_id": message.get("message_id"),
                                   "allow_sending_without_reply": True},
             )
@@ -250,14 +310,16 @@ class CalloutTelegram:
         """Разослать запрос во все беседы фракции. Возвращает число доставок."""
         delivered = 0
         for chat in await self.repo.list_chats(faction_role_id):
-            if await self._send_html(int(chat["chat_id"]), text):
+            if await self._send_html(int(chat["chat_id"]), text, thread_id=chat.get("thread_id")):
                 delivered += 1
         return delivered
 
-    async def _send_html(self, chat_id: int, text: str, *, retry: bool = True) -> bool:
+    async def _send_html(self, chat_id: int, text: str, *, thread_id: Optional[int] = None,
+                         retry: bool = True) -> bool:
         try:
             await self.client.call(
                 "sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
+                message_thread_id=thread_id,
                 link_preview_options={"is_disabled": True},
             )
             return True
@@ -269,6 +331,14 @@ class CalloutTelegram:
             retry_after = e.parameters.get("retry_after")
             if e.error_code == 429 and retry_after and retry:
                 await asyncio.sleep(min(float(retry_after), 30))
+                return await self._send_html(chat_id, text, thread_id=thread_id, retry=False)
+            if thread_id and e.error_code == 400 and _topic_problem(e.description):
+                # Тему удалили или закрыли — запрос не теряем, шлём в общий чат
+                if "not found" in e.description.lower():
+                    await self.repo.set_chat_thread(chat_id, None, None)
+                    logger.info(f"Беседа {chat_id}: тема {thread_id} удалена — запросы идут в общий чат")
+                else:
+                    logger.warning(f"Беседа {chat_id}: тема {thread_id} недоступна ({e}) — запрос в общий чат")
                 return await self._send_html(chat_id, text, retry=False)
             if e.error_code == 403 or "chat not found" in e.description.lower():
                 await self.repo.unlink_chat(chat_id)
