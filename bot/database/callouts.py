@@ -90,7 +90,8 @@ SCHEMA = [
 
 # Колонки, добавленные после первого выката (досоздаются через ALTER TABLE)
 ADDED_COLUMNS = {
-    "callout_chats": {"faction_name": "TEXT"},
+    # thread_id — тема форума (мультифорумная беседа), куда идут запросы; NULL — общий чат
+    "callout_chats": {"faction_name": "TEXT", "thread_id": "INTEGER", "thread_title": "TEXT"},
     "callout_guilds": {"sender_role_ids": "TEXT NOT NULL DEFAULT '[]'"},
 }
 
@@ -279,6 +280,15 @@ class CalloutsRepository:
             """,
             (chat_id, faction_role_id, faction_name, title, linked_by_tg),
         )
+
+    async def set_chat_thread(self, chat_id: int, thread_id: Optional[int],
+                              thread_title: Optional[str]) -> bool:
+        """Тема форума для запросов беседы (None — общий чат / General)."""
+        cursor = await self._execute(
+            "UPDATE callout_chats SET thread_id = ?, thread_title = ? WHERE chat_id = ?",
+            (thread_id, thread_title if thread_id else None, chat_id),
+        )
+        return cursor.rowcount > 0
 
     async def unlink_chat(self, chat_id: int) -> bool:
         cursor = await self._execute("DELETE FROM callout_chats WHERE chat_id = ?", (chat_id,))

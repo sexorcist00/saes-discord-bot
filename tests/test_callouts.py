@@ -295,6 +295,99 @@ async def test_send_callout_handles_kicked_and_migrated_chats(tg, repo):
     assert (await repo.get_chat(-33))["title"] == "migrated"
 
 
+def topic_msg(text, thread_id=77, topic="Запросы", chat_id=-100, user_id=42):
+    """Сообщение в теме беседы-форума."""
+    return {"message": {"message_id": 5, "text": text, "from": {"id": user_id},
+                        "message_thread_id": thread_id, "is_topic_message": True,
+                        "reply_to_message": {"message_id": thread_id, "forum_topic_created": {"name": topic}},
+                        "chat": {"id": chat_id, "type": "supergroup", "title": "Суд", "is_forum": True}}}
+
+
+def general_msg(text, chat_id=-100, user_id=42):
+    msg = group_msg(text, chat_id=chat_id, user_id=user_id)
+    msg["message"]["chat"]["is_forum"] = True
+    return msg
+
+
+async def test_tg_here_routes_requests_to_topic(tg, repo):
+    await repo.link_chat(-100, COURT, "Суд", "Суд", 1)
+    tg.client.handlers["getChatMember"] = lambda **p: {"status": "member"}
+    await tg.handle_update(topic_msg("/here"))
+    assert (await repo.get_chat(-100))["thread_id"] is None          # не админ — отказ
+    assert "только администраторы" in tg.client.sent()[-1][1]
+
+    tg.client.handlers["getChatMember"] = lambda **p: {"status": "administrator"}
+    await tg.handle_update(topic_msg("/here@CalloutBot"))
+    chat = await repo.get_chat(-100)
+    assert chat["thread_id"] == 77 and chat["thread_title"] == "Запросы"
+    reply = [p for m, p in tg.client.calls if m == "sendMessage"][-1]
+    assert reply["message_thread_id"] == 77 and "в эту тему" in reply["text"]
+
+    await tg.handle_update(general_msg("/status"))
+    assert "в тему «Запросы»" in tg.client.sent()[-1][1]
+
+    await tg.send_callout(COURT, "<b>запрос</b>")
+    sent = [p for m, p in tg.client.calls if m == "sendMessage"][-1]
+    assert sent["chat_id"] == -100 and sent["message_thread_id"] == 77
+
+    await tg.handle_update(general_msg("/here"))                       # из General — обратно в общий чат
+    assert (await repo.get_chat(-100))["thread_id"] is None
+    assert "общий чат" in tg.client.sent()[-1][1]
+
+
+async def test_tg_link_inside_topic_remembers_it(tg, repo):
+    await add_code(repo, "AAAA-BBBB")
+    await tg.handle_update(topic_msg("/link AAAA-BBBB", thread_id=9, topic="Каллауты"))
+    chat = await repo.get_chat(-100)
+    assert chat["faction_role_id"] == COURT and chat["thread_id"] == 9 and chat["thread_title"] == "Каллауты"
+    assert "в эту тему" in tg.client.sent()[-1][1]
+
+
+async def test_tg_link_in_forum_general_hints_about_here(tg, repo):
+    await add_code(repo, "AAAA-BBBB")
+    await tg.handle_update(general_msg("/link AAAA-BBBB"))
+    assert (await repo.get_chat(-100))["thread_id"] is None
+    assert "/here@CalloutBot" in tg.client.sent()[-1][1]
+
+
+async def test_tg_here_needs_link_and_forum(tg, repo):
+    await tg.handle_update(topic_msg("/here"))
+    assert "сначала /link" in tg.client.sent()[-1][1]
+    await repo.link_chat(-100, COURT, "Суд", "Суд", 1)
+    await tg.handle_update(group_msg("/here"))
+    assert "нет тем" in tg.client.sent()[-1][1]
+
+
+async def test_deleted_topic_falls_back_to_general(tg, repo):
+    await repo.link_chat(-100, COURT, "Суд", "Суд", 1)
+    await repo.set_chat_thread(-100, 77, "Запросы")
+
+    def send(chat_id, message_thread_id=None, **p):
+        if message_thread_id:
+            raise TelegramError(400, "Bad Request: message thread not found")
+        return {}
+
+    tg.client.handlers["sendMessage"] = send
+    assert await tg.send_callout(COURT, "<b>запрос</b>") == 1
+    calls = [p for m, p in tg.client.calls if m == "sendMessage"]
+    assert calls[0]["message_thread_id"] == 77 and calls[1].get("message_thread_id") is None
+    assert (await repo.get_chat(-100))["thread_id"] is None
+
+
+async def test_closed_topic_keeps_setting_but_delivers(tg, repo):
+    await repo.link_chat(-100, COURT, "Суд", "Суд", 1)
+    await repo.set_chat_thread(-100, 77, "Запросы")
+
+    def send(chat_id, message_thread_id=None, **p):
+        if message_thread_id:
+            raise TelegramError(400, "Bad Request: TOPIC_CLOSED")
+        return {}
+
+    tg.client.handlers["sendMessage"] = send
+    assert await tg.send_callout(COURT, "<b>запрос</b>") == 1
+    assert (await repo.get_chat(-100))["thread_id"] == 77
+
+
 # ═══════════════════════════════ Discord ═══════════════════════════════
 
 
